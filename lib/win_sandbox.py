@@ -33,7 +33,7 @@ import threading
 from ctypes import (Structure, byref, c_int32, c_int64, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p, c_wchar_p,
                     sizeof)
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = ["__version__", "run_process_windows", "run_python_windows", "run_python_core", "cleanup_sandbox", "probe", "is_supported",
            "describe_limits", "cli_main", "SandboxError", "EXIT_TIMEOUT", "EXIT_SANDBOX", "EXIT_UNSUPPORTED"]
@@ -152,7 +152,7 @@ READ_MASK = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
 WRITE_MASK = READ_MASK | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD
 SE_FILE_OBJECT = 1
 DACL_SECURITY_INFORMATION = 0x00000004
-GRANT_ACCESS, REVOKE_ACCESS = 1, 4
+GRANT_ACCESS, SET_ACCESS, REVOKE_ACCESS = 1, 2, 4
 TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN = 0, 0
 SUB_CONTAINERS_AND_OBJECTS_INHERIT = 0x3
 OBJECT_NO_INHERIT = 0x0
@@ -277,7 +277,7 @@ class SandboxError(RuntimeError):
     """Raised when sandbox setup or validation fails (always mapped to EXIT_SANDBOX; never escapes public APIs)."""
 
 
-# ============================= Win32 FFI Bindings (38 functions with explicit argtypes/restype) =============================
+# ============================= Win32 FFI Bindings (39 functions with explicit argtypes/restype) =============================
 # Without explicit argtypes, ctypes passes integers as 32-bit ints, truncating 64-bit handles and pointers.
 _V, _S, _I, _U, _SZ = c_void_p, c_wchar_p, c_int32, c_uint32, c_size_t
 _SIGNATURES = {
@@ -304,6 +304,7 @@ _SIGNATURES = {
     "ReleaseMutex": ("kernel32", _I, [_V]),
     "GetFileType": ("kernel32", _U, [_V]),
     "PeekNamedPipe": ("kernel32", _I, [_V, _V, _U, _V, _V, _V]),
+    "GetWindowsDirectoryW": ("kernel32", _U, [_V, _U]),
     "InitializeProcThreadAttributeList": ("kernel32", _I, [_V, _U, _U, _V]),
     "UpdateProcThreadAttribute": ("kernel32", _I, [_V, _U, _SZ, _V, _SZ, _V, _V]),
     "DeleteProcThreadAttributeList": ("kernel32", None, [_V]),
@@ -541,39 +542,93 @@ def _is_drive_root(p: str) -> bool:
 
 
 def _pick(environ, name: str):
-    return environ.get(name)
+    val = environ.get(name)
+    if val:
+        return str(val).strip()
+    low = name.lower()
+    for k, v in environ.items():
+        if str(k).lower() == low and v:
+            return str(v).strip()
+    return ""
+
+
+_K32_GET_WINDIR = None
+
+
+def _win32_windows_dir() -> str:
+    """Retrieves the Windows directory via Win32 GetWindowsDirectoryW (fail-closed fallback when SystemRoot/windir are absent)."""
+    global _K32_GET_WINDIR
+    if not _IS_WINDOWS:
+        return ""
+    try:
+        fn = _K32_GET_WINDIR
+        if fn is None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            fn = k32.GetWindowsDirectoryW
+            fn.restype = _U
+            fn.argtypes = [_V, _U]
+            _K32_GET_WINDIR = fn
+        buf = ctypes.create_unicode_buffer(260)
+        n = fn(buf, 260)
+        if n >= 260:
+            buf = ctypes.create_unicode_buffer(n + 1)
+            n = fn(buf, n + 1)
+        return buf.value.strip() if n > 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _cached_env_dirs(environ) -> tuple:
-    """Returns and caches canonicalized protected/system/profile tuples keyed by the 7 relevant env values."""
-    key = tuple(
-        environ.get(v)
+    """Returns and caches canonicalized protected/system/profile tuples keyed by the 7 relevant env values.
+    Fail-closed: recovers SystemRoot via Win32 GetWindowsDirectoryW when absent from environ, and raises
+    SandboxError if USERPROFILE or SystemRoot cannot be determined."""
+    env_vals = tuple(
+        _pick(environ, v)
         for v in ("USERPROFILE", "SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "ALLUSERSPROFILE")
     )
+    prof_raw, sysroot_env, windir_env = env_vals[0], env_vals[1], env_vals[2]
+    if not prof_raw:
+        raise SandboxError("cannot determine protected USERPROFILE directory: USERPROFILE is missing or empty (fail-closed)")
+    used_win32_fallback = False
+    eff_sysroot = sysroot_env or windir_env
+    if not eff_sysroot:
+        eff_sysroot = _win32_windows_dir()
+        used_win32_fallback = True
+    if not eff_sysroot:
+        raise SandboxError("cannot determine protected SystemRoot/windir directory (fail-closed)")
+    key = env_vals + (eff_sysroot,)
     cached = _ENV_DIRS_CACHE.get(key)
-    if cached is not None and _IS_WINDOWS:
+    if cached is not None and _IS_WINDOWS and not used_win32_fallback:
         return cached
     prot = []
+    seen_prot = set()
     seen_drives = set()
-    for v in key:
+    for v in (prof_raw, eff_sysroot) + env_vals[1:]:
         if v:
             c = _canonical(v)
-            prot.append(c)
+            if c not in seen_prot:
+                seen_prot.add(c)
+                prot.append(c)
             drive = ntpath.splitdrive(_strip_win_prefix(c))[0]
             if drive:
                 d_low = drive.lower()
                 if d_low not in seen_drives:
                     seen_drives.add(d_low)
-                    prot.append(_canonical(drive + "\\Users"))
-    sys_dirs = tuple(
-        _canonical(environ[v])
-        for v in ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")
-        if environ.get(v)
-    )
-    prof_raw = _pick(environ, "USERPROFILE")
-    prof_canon = _canonical(prof_raw) if prof_raw else None
-    res = (tuple(prot), sys_dirs, prof_canon)
-    if _IS_WINDOWS:
+                    u = _canonical(drive + "\\Users")
+                    if u not in seen_prot:
+                        seen_prot.add(u)
+                        prot.append(u)
+    sys_list = []
+    seen_sys = set()
+    for v in (eff_sysroot,) + env_vals[1:6]:
+        if v:
+            c = _canonical(v)
+            if c not in seen_sys:
+                seen_sys.add(c)
+                sys_list.append(c)
+    prof_canon = _canonical(prof_raw)
+    res = (tuple(prot), tuple(sys_list), prof_canon)
+    if _IS_WINDOWS and not used_win32_fallback:
         if len(_ENV_DIRS_CACHE) >= 32:
             _ENV_DIRS_CACHE.clear()
         _ENV_DIRS_CACHE[key] = res
@@ -652,20 +707,55 @@ def check_read_root(path: str, environ=None) -> str:
     return real
 
 
+def _is_pe_file(path: str) -> bool:
+    """Returns True when `path` is a regular file starting with a valid DOS/PE 'MZ' header."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def _path_in_allowed_exe_roots(path: str, allowed_spec: tuple) -> bool:
+    """Returns True when `path` lies inside an allowed recursive root or directly inside an exact root (e.g. SystemRoot)."""
+    allowed_dirs_canon, exact_dirs_canon = allowed_spec
+    c = _canonical(path)
+    if any(_within_canon(c, d) for d in allowed_dirs_canon):
+        return True
+    if exact_dirs_canon:
+        if os.path.isdir(path):
+            return c in exact_dirs_canon
+        return ntpath.dirname(c) in exact_dirs_canon
+    return False
+
+
 def _python_roots(python_exe: str) -> list:
-    """Directories requiring read access to run Python: exe dir, venv root (if pyvenv.cfg exists), home from pyvenv.cfg, and sys prefixes."""
+    """Directories requiring read access to run Python: exe dir, venv root (if pyvenv.cfg exists), home from pyvenv.cfg, and sys prefixes.
+    Validates pyvenv.cfg and its `home` entry strictly to block forged pyvenv.cfg pointing to sensitive host folders."""
     exe_dir = ntpath.dirname(python_exe)
     roots = [exe_dir]
     parent = ntpath.dirname(exe_dir)
     cfg = ntpath.join(parent, "pyvenv.cfg")
     if os.path.isfile(cfg):
+        if _is_link_or_junction(cfg):
+            raise SandboxError(f"refusing symlink/junction pyvenv.cfg: {cfg}")
         roots.append(parent)
         try:
             with open(cfg, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     k, _, v = line.partition("=")
                     if k.strip().lower() == "home" and v.strip():
-                        roots.append(v.strip())
+                        home_raw = v.strip()
+                        _validate_raw_path(home_raw)
+                        if _is_link_or_junction(home_raw):
+                            raise SandboxError(f"refusing symlink/junction pyvenv.cfg home: {home_raw}")
+                        if not os.path.isdir(home_raw):
+                            raise SandboxError(f"pyvenv.cfg home directory does not exist: {home_raw}")
+                        if _IS_WINDOWS and not any(_is_pe_file(os.path.join(home_raw, n)) for n in PYTHON_EXE_NAMES):
+                            raise SandboxError(f"refusing untrusted pyvenv.cfg home without a valid Python PE binary: {home_raw}")
+                        roots.append(home_raw)
+        except SandboxError:
+            raise
         except OSError:
             pass
     if os.path.normcase(python_exe) == os.path.normcase(sys.executable):
@@ -1425,6 +1515,7 @@ class _AclManager:
 
     def __init__(self, api, sid: int, persist: bool = True):
         self.api, self.sid, self.persist = api, sid, persist
+        self.newly_granted = []
         cached = getattr(api, "_cached_aap_sid", 0) if isinstance(api, _Win32) else 0
         if cached:
             self._aap = cached
@@ -1542,6 +1633,7 @@ class _AclManager:
         except SandboxError as e:
             raise SandboxError(f"cannot grant the sandbox {'read' if mode == 'r' else 'write'} access to {path}: {e}. "
                                f"Run once as an administrator: icacls \"{path}\" /grant *{ALL_APP_PACKAGES_SID}:(OI)(CI)(RX)") from None
+        self.newly_granted.append((path, own, do_persist))
         eff_after, _, deny_after = (self._masks(path) + (0,))[:3]
         if deny_after & need:
             raise SandboxError(f"explicit DENY ACE (0x{deny_after:08X}) on {path} overrides granted access")
@@ -1554,6 +1646,24 @@ class _AclManager:
         if not os.path.exists(path):
             return
         self._modify(path, 0, REVOKE_ACCESS)
+
+    def rollback_newly_granted(self) -> None:
+        """Reverts every ACL newly modified by ensure() on this instance (prevents orphaned host ACEs on launch failure)."""
+        seen = set()
+        for path, prev_own, persisted in reversed(self.newly_granted):
+            k = _nt(path)
+            if k in seen:
+                continue
+            seen.add(k)
+            try:
+                if prev_own == 0:
+                    self.revoke(path)
+                    _unrecord_grant(path, persist=persisted)
+                else:
+                    self._modify(path, prev_own, SET_ACCESS)
+            except Exception:  # noqa: BLE001
+                pass
+        self.newly_granted.clear()
 
 
 # ============================= Process Attribute List =============================
@@ -2356,7 +2466,7 @@ def _dedup_ancestors(paths: list) -> list:
 def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOUT, memory_limit_mb: int = DEFAULT_MEMORY_MB,
                         max_processes: int = DEFAULT_MAX_PROCESSES, read_dirs=(), write_dirs=(), env: dict = None,
                         stdin_data=None, *, profile_name: str = None, isolate_session: bool = False,
-                        _api=None, _profile=None, _acl=None) -> tuple:
+                        _api=None, _profile=None, _acl=None, _allowed_exe_roots=None) -> tuple:
     """Runs any Windows executable or command isolated in an AppContainer and Job Object (inspired by Linux bwrap).
     Always returns (stdout, stderr, exit_code) as explicit strings/int; never raises exceptions.
 
@@ -2381,6 +2491,7 @@ def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOU
     ephemeral_name = None
     ephemeral_acl = None
     ephemeral_granted: list = []
+    shared_acls_to_rollback: list = []
     held_venv_cfgs: list = []
     try:
         if _api is None and not _IS_WINDOWS:
@@ -2400,10 +2511,16 @@ def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOU
         if not argv or not argv[0]:
             raise SandboxError("cmd_args is empty: no executable specified")
 
+        if ("\\" in argv[0]) or ("/" in argv[0]) or (":" in argv[0]):
+            _validate_raw_path(argv[0])
         exe = _resolve_executable(argv[0])
         argv[0] = exe
         if "\\windowsapps\\" in exe.lower():
             raise SandboxError("Microsoft Store binary (WindowsApps alias) cannot run inside an AppContainer; use a standard win32 executable")
+        if _IS_WINDOWS and not _is_pe_file(exe):
+            raise SandboxError(f"refusing non-executable file (missing PE MZ header): {exe}")
+        if _allowed_exe_roots is not None and not _path_in_allowed_exe_roots(exe, _allowed_exe_roots):
+            raise SandboxError(f"refusing executable outside allowed policy roots: {exe}")
 
         timeout = _clamp(timeout, 1, HARD_MAX_TIMEOUT, DEFAULT_TIMEOUT)
         mem = _clamp(memory_limit_mb, MIN_MEMORY_MB, HARD_MAX_MEMORY_MB, DEFAULT_MEMORY_MB)
@@ -2454,6 +2571,8 @@ def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOU
         seen_exe = set()
         raw_exe_reads = []
         for r in _exe_roots(exe):
+            if _allowed_exe_roots is not None and not _path_in_allowed_exe_roots(r, _allowed_exe_roots):
+                raise SandboxError(f"refusing executable/pyvenv.cfg root outside allowed policy roots: {r}")
             kr = check_read_root(r)
             if kr not in seen_exe:
                 seen_exe.add(kr)
@@ -2522,6 +2641,8 @@ def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOU
             ephemeral_acl = acl
             with _GRANT_LOCK:
                 _OWN_EPHEMERAL_SESSIONS[ephemeral_name] = (ephemeral_profile, ephemeral_acl, ephemeral_granted)
+        elif not use_ephemeral:
+            shared_acls_to_rollback.append((acl, _acl is None))
         if hasattr(acl, "persist"):
             acl.persist = not use_ephemeral
         mirrored_map: dict = {}
@@ -2532,69 +2653,65 @@ def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOU
                 _record_session_profile(ephemeral_name, persistent_ephemeral_paths or [path_to_record])
                 ephemeral_paths_recorded = True
 
-        try:
-            for d in exe_reads:
-                cached_mirror = _find_ready_mirror(d) if (_acl is None and is_py_exe) else (_MIRRORED_ROOTS.get(_nt(d)) if is_py_exe else "")
-                if _is_mirror_ready(cached_mirror):
-                    granted_own = acl.ensure(cached_mirror, "r")
-                    mirrored_map[_nt(d)] = (d, cached_mirror)
-                    if use_ephemeral and granted_own is not False:
-                        ephemeral_granted.append(cached_mirror)
-                    continue
-                if use_ephemeral and _acl is None and is_py_exe and os.path.isdir(os.path.join(d, "Lib")) and os.path.isdir(os.path.join(d, "DLLs")):
-                    try:
-                        ephem_mask, _, ephem_deny = (acl._masks(d) + (0,))[:3]
-                    except SandboxError:
-                        ephem_mask, ephem_deny = 0, 0
-                    if not (ephem_deny & READ_MASK) and (ephem_mask & READ_MASK) != READ_MASK:
-                        mirror_d = _stage_python_runtime_mirror(d, api, acl=acl)
-                        granted_own = acl.ensure(mirror_d, "r")
-                        mirrored_map[_nt(d)] = (d, mirror_d)
-                        if granted_own is not False:
-                            ephemeral_granted.append(mirror_d)
-                        continue
-                try:
-                    if use_ephemeral and not ephemeral_paths_recorded and _acl is None:
-                        try:
-                            cur_m, _, _ = (acl._masks(d) + (0,))[:3]
-                        except SandboxError:
-                            cur_m = 0
-                        if (cur_m & READ_MASK) != READ_MASK:
-                            _ensure_recorded_before_persistent_grant(d)
-                    granted_own = acl.ensure(d, "r")
-                    if use_ephemeral and granted_own is not False:
-                        ephemeral_granted.append(d)
-                except SandboxError as e:
-                    if is_py_exe and "SetNamedSecurityInfoW" in str(e) and "explicit DENY ACE" not in str(e) and os.path.isdir(d):
-                        mirror_d = _stage_python_runtime_mirror(d, api, acl=acl)
-                        granted_own = acl.ensure(mirror_d, "r")
-                        mirrored_map[_nt(d)] = (d, mirror_d)
-                        if use_ephemeral and granted_own is not False:
-                            ephemeral_granted.append(mirror_d)
-                    else:
-                        raise
-            for d in extra_reads:
-                if _nt(d) in mirrored_map:
-                    eff_d = mirrored_map[_nt(d)][1]
-                else:
-                    eff_d = d
-                if use_ephemeral and not ephemeral_paths_recorded:
-                    _ensure_recorded_before_persistent_grant(eff_d)
-                granted_own = acl.ensure(eff_d, "r")
+        for d in exe_reads:
+            cached_mirror = _find_ready_mirror(d) if (_acl is None and is_py_exe) else (_MIRRORED_ROOTS.get(_nt(d)) if is_py_exe else "")
+            if _is_mirror_ready(cached_mirror):
+                granted_own = acl.ensure(cached_mirror, "r")
+                mirrored_map[_nt(d)] = (d, cached_mirror)
                 if use_ephemeral and granted_own is not False:
-                    ephemeral_granted.append(eff_d)
-            for d in writes:
-                is_temp_scratch = owned and d == scratch
-                if use_ephemeral and not is_temp_scratch and not ephemeral_paths_recorded:
-                    _ensure_recorded_before_persistent_grant(d)
-                if hasattr(acl, "persist"):
-                    acl.persist = (not use_ephemeral) and (not is_temp_scratch)
-                acl.ensure(d, "w")
-                if use_ephemeral and not is_temp_scratch:
+                    ephemeral_granted.append(cached_mirror)
+                continue
+            if use_ephemeral and _acl is None and is_py_exe and os.path.isdir(os.path.join(d, "Lib")) and os.path.isdir(os.path.join(d, "DLLs")):
+                try:
+                    ephem_mask, _, ephem_deny = (acl._masks(d) + (0,))[:3]
+                except SandboxError:
+                    ephem_mask, ephem_deny = 0, 0
+                if not (ephem_deny & READ_MASK) and (ephem_mask & READ_MASK) != READ_MASK:
+                    mirror_d = _stage_python_runtime_mirror(d, api, acl=acl)
+                    granted_own = acl.ensure(mirror_d, "r")
+                    mirrored_map[_nt(d)] = (d, mirror_d)
+                    if granted_own is not False:
+                        ephemeral_granted.append(mirror_d)
+                    continue
+            try:
+                if use_ephemeral and not ephemeral_paths_recorded and _acl is None:
+                    try:
+                        cur_m, _, _ = (acl._masks(d) + (0,))[:3]
+                    except SandboxError:
+                        cur_m = 0
+                    if (cur_m & READ_MASK) != READ_MASK:
+                        _ensure_recorded_before_persistent_grant(d)
+                granted_own = acl.ensure(d, "r")
+                if use_ephemeral and granted_own is not False:
                     ephemeral_granted.append(d)
-        finally:
-            if _acl is None and not use_ephemeral:
-                acl.close()
+            except SandboxError as e:
+                if is_py_exe and "SetNamedSecurityInfoW" in str(e) and "explicit DENY ACE" not in str(e) and os.path.isdir(d):
+                    mirror_d = _stage_python_runtime_mirror(d, api, acl=acl)
+                    granted_own = acl.ensure(mirror_d, "r")
+                    mirrored_map[_nt(d)] = (d, mirror_d)
+                    if use_ephemeral and granted_own is not False:
+                        ephemeral_granted.append(mirror_d)
+                else:
+                    raise
+        for d in extra_reads:
+            if _nt(d) in mirrored_map:
+                eff_d = mirrored_map[_nt(d)][1]
+            else:
+                eff_d = d
+            if use_ephemeral and not ephemeral_paths_recorded:
+                _ensure_recorded_before_persistent_grant(eff_d)
+            granted_own = acl.ensure(eff_d, "r")
+            if use_ephemeral and granted_own is not False:
+                ephemeral_granted.append(eff_d)
+        for d in writes:
+            is_temp_scratch = owned and d == scratch
+            if use_ephemeral and not is_temp_scratch and not ephemeral_paths_recorded:
+                _ensure_recorded_before_persistent_grant(d)
+            if hasattr(acl, "persist"):
+                acl.persist = (not use_ephemeral) and (not is_temp_scratch)
+            acl.ensure(d, "w")
+            if use_ephemeral and not is_temp_scratch:
+                ephemeral_granted.append(d)
 
         if is_py_exe and mirrored_map:
             exe_real = _resolve_target_path(exe)
@@ -2622,34 +2739,52 @@ def run_process_windows(cmd_args, cwd: str = None, timeout: int = DEFAULT_TIMEOU
             res = _execute(api, req, profile)
         except SandboxError as e:
             if not use_ephemeral and _profile is None and f"CreateProcessW failed (Win32 error {ERROR_FILE_NOT_FOUND}:" in str(e):
+                for s_acl, owns_s in reversed(shared_acls_to_rollback):
+                    if hasattr(s_acl, "rollback_newly_granted"):
+                        s_acl.rollback_newly_granted()
+                    if owns_s:
+                        try:
+                            s_acl.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                shared_acls_to_rollback.clear()
                 profile = _reset_profile_singleton(api, profile)
                 retry_acl = _acl or _AclManager(api, profile.sid)
-                try:
-                    eff_reads = [mirrored_map[_nt(d)][1] if _nt(d) in mirrored_map else d for d in reads]
-                    with _GRANT_LOCK:
-                        for p in eff_reads + writes:
-                            _GRANTED.pop(p, None)
-                    for d in eff_reads:
-                        if hasattr(retry_acl, "persist"):
-                            retry_acl.persist = True
-                        retry_acl.ensure(d, "r")
-                    for d in writes:
-                        is_temp_scratch = owned and d == scratch
-                        if hasattr(retry_acl, "persist"):
-                            retry_acl.persist = not is_temp_scratch
-                        retry_acl.ensure(d, "w")
-                finally:
-                    if _acl is None:
-                        retry_acl.close()
+                shared_acls_to_rollback.append((retry_acl, _acl is None))
+                eff_reads = [mirrored_map[_nt(d)][1] if _nt(d) in mirrored_map else d for d in reads]
+                with _GRANT_LOCK:
+                    for p in eff_reads + writes:
+                        _GRANTED.pop(p, None)
+                for d in eff_reads:
+                    if hasattr(retry_acl, "persist"):
+                        retry_acl.persist = True
+                    retry_acl.ensure(d, "r")
+                for d in writes:
+                    is_temp_scratch = owned and d == scratch
+                    if hasattr(retry_acl, "persist"):
+                        retry_acl.persist = not is_temp_scratch
+                    retry_acl.ensure(d, "w")
                 res = _execute(api, req, profile)
             else:
                 raise
         return res.stdout, res.stderr, res.exit_code
     except SandboxError as e:
+        for s_acl, _ in reversed(shared_acls_to_rollback):
+            if hasattr(s_acl, "rollback_newly_granted"):
+                s_acl.rollback_newly_granted()
         return "", f"Sandbox unavailable: {e}", EXIT_SANDBOX
     except Exception as e:  # noqa: BLE001  (Never raise into callers / MCP servers)
+        for s_acl, _ in reversed(shared_acls_to_rollback):
+            if hasattr(s_acl, "rollback_newly_granted"):
+                s_acl.rollback_newly_granted()
         return "", f"Sandbox unavailable: internal error {type(e).__name__}: {e}", EXIT_SANDBOX
     finally:
+        for s_acl, owns_s in reversed(shared_acls_to_rollback):
+            if owns_s:
+                try:
+                    s_acl.close()
+                except Exception:  # noqa: BLE001
+                    pass
         if held_venv_cfgs:
             _release_venv_cfg_mirrors(held_venv_cfgs, api=run_api)
         if ephemeral_acl is not None:
@@ -3061,6 +3196,8 @@ def _validate_mcp_python(py_path: str) -> str:
         raise ValueError(f"--python target must not be a symlink or junction: {py_path}")
     if "\\windowsapps\\" in cand.lower():
         raise ValueError(f"--python target cannot be a Microsoft Store WindowsApps alias: {py_path}")
+    if _IS_WINDOWS and not _is_pe_file(cand):
+        raise ValueError(f"--python target is not a valid Windows PE binary (missing MZ header): {py_path}")
     if _is_frozen() and _is_same_executable(cand, sys.executable):
         raise ValueError("--python cannot point to the frozen executable itself")
     return cand
@@ -3186,6 +3323,80 @@ def _mcp_dir_list(value, roots, label: str) -> list:
     return list(value)
 
 
+def _mcp_allowed_exe_roots(policy: dict) -> tuple:
+    """Returns (allowed_dirs_canon, exact_dirs_canon) defining where MCP run_sandboxed_process executables
+    and their automatic _exe_roots()/pyvenv.cfg roots may reside."""
+    sysroot = _pick(os.environ, "SystemRoot") or _pick(os.environ, "windir") or _win32_windows_dir()
+    if not sysroot:
+        raise ValueError("cannot determine SystemRoot to validate command executable (fail-closed)")
+    allowed_dirs = [
+        _canonical(ntpath.join(sysroot, "System32")),
+        _canonical(ntpath.join(sysroot, "SysWOW64")),
+    ]
+    exact_dirs = {_canonical(sysroot)}
+    for r in policy.get("ro_roots") or ():
+        try:
+            allowed_dirs.append(_mcp_norm(r))
+        except SandboxError:
+            continue
+    trusted_py = policy.get("python_exe")
+    if not trusted_py and policy.get("python_available", True) and not _is_frozen():
+        trusted_py = sys.executable
+    if trusted_py:
+        try:
+            py_abs = os.path.abspath(_strip_win_prefix(trusted_py))
+            for r in _python_roots(py_abs):
+                allowed_dirs.append(_canonical(r))
+        except SandboxError:
+            pass
+    return tuple(dict.fromkeys(allowed_dirs)), frozenset(exact_dirs)
+
+
+def _mcp_validate_command(command, policy: dict, write_dirs: list, cwd) -> tuple:
+    """Strictly validates MCP run_sandboxed_process command[0] before any ACL grant:
+    rejects non-PE files (missing 'MZ'), executables inside writable roots unless explicitly in ro_roots,
+    executables outside trusted system/operator-read/trusted-Python roots, and forged pyvenv.cfg homes."""
+    if isinstance(command, str) and command.strip():
+        cmd = command
+        argv = _split_cmdline_win(command)
+    elif isinstance(command, list) and command and all(isinstance(x, str) and x for x in command):
+        cmd = list(command)
+        argv = list(command)
+    else:
+        raise ValueError("command must be a non-empty array of strings or a non-empty command string")
+    if not argv or not argv[0]:
+        raise ValueError("command executable is empty")
+    raw_exe = argv[0]
+    if ("\\" in raw_exe) or ("/" in raw_exe) or (":" in raw_exe):
+        try:
+            _validate_raw_path(raw_exe)
+        except SandboxError as e:
+            raise ValueError(f"command executable rejected: {e}") from None
+    try:
+        exe = _resolve_executable(raw_exe)
+    except SandboxError as e:
+        raise ValueError(f"command executable rejected: {e}") from None
+    if "\\windowsapps\\" in exe.lower():
+        raise ValueError("command executable cannot be a Microsoft Store WindowsApps alias")
+    if _IS_WINDOWS and not _is_pe_file(exe):
+        raise ValueError(f"command executable is not a valid Windows PE binary (missing MZ header): {raw_exe}")
+    explicit_ro = list(policy.get("ro_roots") or [])
+    writable = list(policy.get("rw_roots") or []) + list(write_dirs or []) + ([cwd] if cwd else [])
+    if writable and _mcp_within(exe, writable) and not (explicit_ro and _mcp_within(exe, explicit_ro)):
+        raise ValueError(f"command executable is inside a writable directory not explicitly allowed read-only by the operator: {raw_exe}")
+    allowed_spec = _mcp_allowed_exe_roots(policy)
+    if not _path_in_allowed_exe_roots(exe, allowed_spec):
+        raise ValueError(f"command executable is outside trusted system directories and operator-allowed read roots: {raw_exe}")
+    try:
+        exe_roots = _exe_roots(exe)
+    except SandboxError as e:
+        raise ValueError(f"command executable roots rejected: {e}") from None
+    for r in exe_roots:
+        if not _path_in_allowed_exe_roots(r, allowed_spec):
+            raise ValueError(f"command executable/pyvenv.cfg root is outside allowed operator roots: {r}")
+    return cmd, allowed_spec
+
+
 def _mcp_run_tool(name: str, args, policy: dict, runners: dict, allowed_keys) -> tuple:
     """Validates agent arguments against the operator policy and runs the tool. Returns (exit_code, stdout, stderr).
     Raises ValueError with a readable message for invalid or disallowed arguments."""
@@ -3231,13 +3442,9 @@ def _mcp_run_tool(name: str, args, policy: dict, runners: dict, allowed_keys) ->
         if policy.get("python_exe"):
             common["python_exe"] = policy["python_exe"]
         return runners["python"](code, **common)
-    command = args.get("command")
-    if isinstance(command, str) and command.strip():
-        cmd = command
-    elif isinstance(command, list) and command and all(isinstance(x, str) and x for x in command):
-        cmd = list(command)
-    else:
-        raise ValueError("command must be a non-empty array of strings or a non-empty command string")
+    cmd, allowed_exe_roots = _mcp_validate_command(args.get("command"), policy, write_dirs, cwd)
+    if runners["process"] is run_process_windows:
+        common["_allowed_exe_roots"] = allowed_exe_roots
     return runners["process"](cmd, **common)
 
 

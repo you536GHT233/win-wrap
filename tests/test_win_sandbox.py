@@ -4,7 +4,7 @@ Targets Windows 10/11 (x64). On non-Windows hosts (Linux/macOS), exits cleanly w
 
 Part A (Windows verification — SDK ABI, AST/helper checks & mocked kernel behavior):
   A-1..A-15 verify Win32 x64 struct sizes/offsets against the Windows SDK, flag constants,
-  complete _SIGNATURES coverage (38 bound Win32 calls), zero third-party imports,
+  complete _SIGNATURES coverage (39 bound Win32 calls), zero third-party imports,
   path validation rules, mocked execution ordering (Job -> suspended CreateProcessW ->
   AssignProcessToJobObject -> ResumeThread -> WaitForSingleObject -> TerminateJobObject),
   fail-closed error hygiene (no handle leaks), bwrap-style CLI parsing, DENY ACE /
@@ -349,10 +349,10 @@ def part_a():
     src = (HERE.parent / "lib" / "win_sandbox.py").read_text(encoding="utf-8")
     used = set(re.findall(r"\bapi\.([A-Z][A-Za-z]+)\(", src)) | set(re.findall(r"self\.api\.([A-Z][A-Za-z]+)\(", src))
     missing = sorted(used - set(W._SIGNATURES))
-    check(f"All called Win32 functions ({len(used)}) are declared in _SIGNATURES (total {len(W._SIGNATURES)} bound)", not missing and len(W._SIGNATURES) == 38, (missing, len(W._SIGNATURES)))
+    check(f"All called Win32 functions ({len(used)}) are declared in _SIGNATURES (total {len(W._SIGNATURES)} bound)", not missing and len(W._SIGNATURES) == 39, (missing, len(W._SIGNATURES)))
     arity = {"CreateProcessW": 10, "ReadFile": 5, "WriteFile": 5, "UpdateProcThreadAttribute": 7, "SetNamedSecurityInfoW": 7, "GetNamedSecurityInfoW": 8,
              "SetInformationJobObject": 4, "CreateAppContainerProfile": 6, "InitializeProcThreadAttributeList": 4, "CreatePipe": 4,
-             "LockFileEx": 6, "UnlockFileEx": 5, "CreateMutexW": 3, "ReleaseMutex": 1, "GetFileType": 1, "PeekNamedPipe": 6}
+             "LockFileEx": 6, "UnlockFileEx": 5, "CreateMutexW": 3, "ReleaseMutex": 1, "GetFileType": 1, "PeekNamedPipe": 6, "GetWindowsDirectoryW": 2}
     check("Critical Win32 function arities match documented signatures", all(len(W._SIGNATURES[n][2]) == k for n, k in arity.items()),
           {n: (len(W._SIGNATURES[n][2]), k) for n, k in arity.items() if len(W._SIGNATURES[n][2]) != k})
     check("Handles and pointers use 64-bit c_void_p (never 32-bit int)", all(W._SIGNATURES[n][1] is W.c_void_p for n in ("CreateJobObjectW", "LocalFree", "FreeSid"))
@@ -410,6 +410,43 @@ def part_a():
     bad_r = ["C:\\", r"C:\Users", r"C:\Users\alice", r"\\srv\share"]
     check("Read guard rejects drive roots, Users, USERPROFILE root, and UNC paths", all(refused(W.check_read_root, p) for p in bad_r))
     check("Read guard allows Python install and project lib/ dirs under user directory", not any(refused(W.check_read_root, p) for p in (r"C:\Users\alice\proj\lib", r"C:\Program Files\Python311", r"C:\Users\alice\AppData\Local\Programs\Python\Python311")))
+
+    env_no_prof = {"SystemRoot": r"C:\Windows", "ProgramFiles": r"C:\Program Files"}
+    try:
+        W.check_write_root(r"C:\work\scratch", env_no_prof)
+        no_prof_w_err = ""
+    except W.SandboxError as e:
+        no_prof_w_err = str(e)
+    try:
+        W.check_read_root(r"C:\work\lib", env_no_prof)
+        no_prof_r_err = ""
+    except W.SandboxError as e:
+        no_prof_r_err = str(e)
+    check("Fail-closed protected roots: missing USERPROFILE rejects check_write_root and check_read_root with SandboxError",
+          "USERPROFILE" in no_prof_w_err and "USERPROFILE" in no_prof_r_err, (no_prof_w_err, no_prof_r_err))
+
+    env_no_sys = {"USERPROFILE": r"C:\Users\alice"}
+    win_dir_live = W._win32_windows_dir() if IS_WIN else ""
+    try:
+        if win_dir_live:
+            W.check_write_root(os.path.join(win_dir_live, "Temp"), env_no_sys)
+            sys_fallback_blocked = False
+        else:
+            sys_fallback_blocked = True
+    except W.SandboxError:
+        sys_fallback_blocked = True
+    orig_win_dir_fn = W._win32_windows_dir
+    try:
+        W._win32_windows_dir = lambda: ""
+        try:
+            W.check_write_root(r"C:\work\scratch", env_no_sys)
+            no_sys_err = ""
+        except W.SandboxError as e:
+            no_sys_err = str(e)
+    finally:
+        W._win32_windows_dir = orig_win_dir_fn
+    check("Fail-closed SystemRoot: recovers Windows dir via GetWindowsDirectoryW when absent and fails closed if unavailable",
+          sys_fallback_blocked and "SystemRoot" in no_sys_err, (win_dir_live, sys_fallback_blocked, no_sys_err))
 
     part_a_flow()
 
@@ -537,7 +574,7 @@ def part_a_flow():
     td = Path(tempfile.mkdtemp(prefix="winsbx_core_"))
     for d in ("venv/Scripts", "lib", "data", "fonts", "out", "shp", "helpers"):
         (td / d).mkdir(parents=True)
-    (td / "venv/Scripts/python.exe").write_bytes(b"")
+    (td / "venv/Scripts/python.exe").write_bytes(b"MZ")
     core = SimpleNamespace(VENV=td / "venv", LIB_DIR=td / "lib", DATA_DIR=td / "data", FONTS_DIR=td / "fonts", SHP_DIR=td / "shp", HELPERS_DIR=td / "helpers",
                            OUT_DIR=td / "out", TIMEOUT_MAX=120, _clip=lambda s: s,
                            _snapshot=lambda: {f.name: (f.stat().st_mtime_ns, f.stat().st_size) for f in (td / "out").glob("*") if f.is_file()})
@@ -1054,12 +1091,13 @@ def part_a_flow():
     check("_InterProcessLock and _atomic_write_lines deduplicate entries and unlink file when empty",
           read_back == ["pathA", "pathB"] and not os.path.exists(test_rec_file), read_back)
 
-    check("OVERLAPPED (32 bytes on x64) plus LockFileEx (6 args), UnlockFileEx (5 args), CreateMutexW, ReleaseMutex, GetFileType, and PeekNamedPipe are in _SIGNATURES (38 functions)",
-          ctypes.sizeof(W.OVERLAPPED) == 32 and len(W._SIGNATURES) == 38
+    check("OVERLAPPED (32 bytes on x64) plus LockFileEx (6 args), UnlockFileEx (5 args), CreateMutexW, ReleaseMutex, GetFileType, PeekNamedPipe, and GetWindowsDirectoryW are in _SIGNATURES (39 functions)",
+          ctypes.sizeof(W.OVERLAPPED) == 32 and len(W._SIGNATURES) == 39
           and W._SIGNATURES["LockFileEx"] == ("kernel32", W.c_int32, [W.c_void_p, W.c_uint32, W.c_uint32, W.c_uint32, W.c_uint32, W.c_void_p])
           and W._SIGNATURES["UnlockFileEx"] == ("kernel32", W.c_int32, [W.c_void_p, W.c_uint32, W.c_uint32, W.c_uint32, W.c_void_p])
           and W._SIGNATURES["CreateMutexW"] == ("kernel32", W.c_void_p, [W.c_void_p, W.c_int32, W.c_wchar_p])
-          and W._SIGNATURES["ReleaseMutex"] == ("kernel32", W.c_int32, [W.c_void_p]))
+          and W._SIGNATURES["ReleaseMutex"] == ("kernel32", W.c_int32, [W.c_void_p])
+          and W._SIGNATURES["GetWindowsDirectoryW"] == ("kernel32", W.c_uint32, [W.c_void_p, W.c_uint32]))
 
     acl_blocked_by_cleanup = FakeAcl()
     fa_lock_busy = FakeApi(fail=["LockFileEx"])
@@ -1239,6 +1277,67 @@ def part_a_flow():
           rc101_1 == 101 and "--max-procs 2" in err101_1 and "max_processes >= 2" in err101_1
           and rc101_2 == 101 and "--max-procs 2" not in err101_2,
           (rc101_1, err101_1, rc101_2, err101_2))
+
+    # Security hardening unit checks: non-PE command[0], forged pyvenv.cfg, and shared-mode ACL rollback on CreateProcessW failure
+    sec_tmp = tempfile.mkdtemp(prefix="winsbx_sec_")
+    try:
+        non_pe_secret = os.path.join(sec_tmp, "id_rsa")
+        Path(non_pe_secret).write_text("PRIVATE-KEY-MATERIAL\n", encoding="utf-8")
+        fake_secret_dir = os.path.join(sec_tmp, "fake_ssh")
+        os.makedirs(fake_secret_dir, exist_ok=True)
+        forged_venv = os.path.join(sec_tmp, "forged_venv")
+        os.makedirs(os.path.join(forged_venv, "Scripts"), exist_ok=True)
+        forged_py = os.path.join(forged_venv, "Scripts", "python.exe")
+        Path(forged_py).write_bytes(b"MZ-fake-cmd")
+        Path(os.path.join(forged_venv, "pyvenv.cfg")).write_text(f"home = {fake_secret_dir}\n", encoding="utf-8")
+
+        acl_nonpe, fa_nonpe = FakeAcl(), FakeApi()
+        _o_np, err_np, rc_np = W.run_process_windows(
+            [non_pe_secret], cwd=tmp_proc, _api=fa_nonpe, _profile=FakeProfile(), _acl=acl_nonpe
+        )
+        acl_fv, fa_fv = FakeAcl(), FakeApi()
+        _o_fv, err_fv, rc_fv = W.run_process_windows(
+            [forged_py, "-c", "pass"], cwd=tmp_proc, _api=fa_fv, _profile=FakeProfile(), _acl=acl_fv
+        )
+        check("run_process_windows rejects non-PE command[0] (missing MZ) and forged pyvenv.cfg home before any ACL grant",
+              rc_np == W.EXIT_SANDBOX and "MZ header" in err_np and acl_nonpe.calls == [] and fa_nonpe.events == []
+              and rc_fv == W.EXIT_SANDBOX and "pyvenv.cfg home" in err_fv and acl_fv.calls == [] and fa_fv.events == [],
+              (rc_np, err_np, acl_nonpe.calls, rc_fv, err_fv, acl_fv.calls))
+
+        class RollbackTrackingAcl:
+            def __init__(self):
+                self.calls = []
+                self.newly_granted = []
+                self.rolled_back = []
+                self.persist = True
+
+            def ensure(self, path, mode, *, persist=None):
+                self.calls.append((mode, path))
+                self.newly_granted.append((path, 0, bool(self.persist)))
+                return True
+
+            def rollback_newly_granted(self):
+                self.rolled_back.extend(p for p, _, _ in reversed(self.newly_granted))
+                self.newly_granted.clear()
+
+            def close(self):
+                pass
+
+        acl_rb = RollbackTrackingAcl()
+        fa_rb = FakeApi(fail=["CreateProcessW"])
+        rb_dir = os.path.join(sec_tmp, "rb_ro")
+        os.makedirs(rb_dir, exist_ok=True)
+        _o_rb, err_rb, rc_rb = W.run_process_windows(
+            [sys.executable, "-c", "pass"], cwd=tmp_proc, read_dirs=[rb_dir],
+            isolate_session=False, _api=fa_rb, _profile=FakeProfile(), _acl=acl_rb
+        )
+        check("Shared-mode launch failure (CreateProcessW) immediately rolls back newly granted ACLs",
+              rc_rb == W.EXIT_SANDBOX and "CreateProcessW" in err_rb and len(acl_rb.calls) >= 2
+              and len(acl_rb.rolled_back) == len(acl_rb.calls) and acl_rb.newly_granted == []
+              and any(os.path.normcase(os.path.realpath(p)) == os.path.normcase(os.path.realpath(rb_dir)) for p in acl_rb.rolled_back),
+              (rc_rb, err_rb, acl_rb.calls, acl_rb.rolled_back))
+    finally:
+        shutil.rmtree(sec_tmp, ignore_errors=True)
 
 
 class _Recorder:
@@ -1717,6 +1816,50 @@ def part_a_release():
         check("MCP policy rejects NTFS ADS (:stream), \\??\\, \\\\.\\, and drive-relative C:Windows in read_dirs/write_dirs/cwd before launch",
               all(r["result"]["isError"] is True and r["result"]["content"][0]["text"].startswith("Invalid arguments:") for r in rs_ads)
               and rec_ads.calls == [], (rs_ads, rec_ads.calls))
+
+        out_secret = os.path.join(out_dir, "id_rsa")
+        Path(out_secret).write_text("SECRET-KEY\n", encoding="utf-8")
+        out_pe = os.path.join(out_dir, "rogue.exe")
+        Path(out_pe).write_bytes(b"MZ-rogue")
+        out_py_target = os.path.join(out_dir, "hidden_py_target")
+        os.makedirs(out_py_target, exist_ok=True)
+        Path(os.path.join(out_py_target, "python.exe")).write_bytes(b"MZ-target")
+        rw_pe = os.path.join(rw_dir, "dropped.exe")
+        Path(rw_pe).write_bytes(b"MZ-dropped")
+        rw_fvenv = os.path.join(rw_dir, "fake_venv")
+        os.makedirs(os.path.join(rw_fvenv, "Scripts"), exist_ok=True)
+        rw_fpy = os.path.join(rw_fvenv, "Scripts", "python.exe")
+        Path(rw_fpy).write_bytes(b"MZ-cmd-copy")
+        Path(os.path.join(rw_fvenv, "pyvenv.cfg")).write_text(f"home = {out_dir}\n", encoding="utf-8")
+        ro_fvenv = os.path.join(ro_dir, "ro_forged_venv")
+        os.makedirs(os.path.join(ro_fvenv, "Scripts"), exist_ok=True)
+        ro_fpy = os.path.join(ro_fvenv, "Scripts", "python.exe")
+        Path(ro_fpy).write_bytes(b"MZ-cmd-copy")
+        Path(os.path.join(ro_fvenv, "pyvenv.cfg")).write_text(f"home = {out_py_target}\n", encoding="utf-8")
+        ro_tool = os.path.join(ro_dir, "allowed_tool.exe")
+        Path(ro_tool).write_bytes(b"MZ-allowed")
+
+        rec_cmd_bad = _Recorder()
+        _rc, rs_cmd_bad, _raw = _mcp_session([
+            _call(1, "run_sandboxed_process", {"command": [out_secret]}),
+            _call(2, "run_sandboxed_process", {"command": [out_pe]}),
+            _call(3, "run_sandboxed_process", {"command": [rw_pe]}),
+            _call(4, "run_sandboxed_process", {"command": [rw_fpy, "/c", "echo", "LEAK"]}),
+            _call(5, "run_sandboxed_process", {"command": [ro_fpy, "-c", "print(1)"]}),
+        ], cfg_args=["--ro-bind", ro_dir, "--bind", rw_dir], run_process=rec_cmd_bad)
+        check("MCP command[0] guard rejects non-PE secrets, out-of-policy PEs, writable-dir PEs, and forged pyvenv.cfg homes before launch",
+              all(r["result"]["isError"] is True and r["result"]["content"][0]["text"].startswith("Invalid arguments:") for r in rs_cmd_bad)
+              and rec_cmd_bad.calls == [], (rs_cmd_bad, rec_cmd_bad.calls))
+
+        rec_cmd_ok = _Recorder(out="OK\n")
+        _rc, rs_cmd_ok, _raw = _mcp_session([
+            _call(1, "run_sandboxed_process", {"command": ["cmd.exe", "/c", "echo", "ok"]}),
+            _call(2, "run_sandboxed_process", {"command": [sys.executable, "-V"]}),
+            _call(3, "run_sandboxed_process", {"command": [ro_tool, "--help"]}),
+        ], cfg_args=["--ro-bind", ro_dir, "--bind", rw_dir], run_process=rec_cmd_ok)
+        check("MCP command[0] guard allows System32 cmd.exe, trusted host Python, and PE binaries inside operator --ro-bind",
+              all(r["result"]["isError"] is False for r in rs_cmd_ok) and len(rec_cmd_ok.calls) == 3,
+              (rs_cmd_ok, rec_cmd_ok.calls))
     finally:
         for d in (ro_dir, rw_dir, out_dir):
             shutil.rmtree(d, ignore_errors=True)
@@ -1838,6 +1981,12 @@ def part_b_mcp():
     tag = os.urandom(4).hex()
     canary = Path(prof) / f"win_sandbox_mcp_canary_{tag}.txt"
     canary.write_text("MCP-CANARY-" + tag, encoding="utf-8")
+    canary_pe = Path(prof) / f"win_sandbox_mcp_canary_pe_{tag}.exe"
+    canary_pe.write_bytes(b"MZ-SECRET-" + tag.encode("ascii"))
+    secret_dir = Path(prof) / f"win_sandbox_mcp_secret_dir_{tag}"
+    secret_dir.mkdir(parents=True, exist_ok=True)
+    secret_key = secret_dir / "id_rsa"
+    secret_key.write_text("SSH-SECRET-" + tag, encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(HERE.parent / "lib"), PYTHONIOENCODING="utf-8")
     stop = threading.Event()
     srv = socket.socket()
@@ -1922,6 +2071,51 @@ def part_b_mcp():
         _r, p = tool("run_sandboxed_python", {"code": "while True:\n    pass", "timeout": 2})
         check("Live MCP: an infinite loop is killed at the timeout and reported as timed_out",
               p and p["exit_code"] == 124 and p["timed_out"] is True and time.time() - t0 < 15, p)
+
+        # Live MCP Exploit Test 1: Forged pyvenv.cfg (home = secret_dir under USERPROFILE) + cmd.exe copied as python.exe inside --bind scratch
+        cmd_src = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+        evil_venv = os.path.join(scratch, "evil_venv")
+        os.makedirs(os.path.join(evil_venv, "Scripts"), exist_ok=True)
+        evil_py = os.path.join(evil_venv, "Scripts", "python.exe")
+        shutil.copy2(cmd_src, evil_py)
+        Path(os.path.join(evil_venv, "pyvenv.cfg")).write_text(f"home = {secret_dir}\n", encoding="utf-8")
+        r_fv_shared, _ = tool("run_sandboxed_process", {"command": [evil_py, "/c", f'type "{secret_key}"'], "isolate_session": False})
+        r_fv_iso, _ = tool("run_sandboxed_process", {"command": [evil_py, "/c", f'type "{secret_key}"'], "isolate_session": True})
+        ic_secret_dir = subprocess.run(["icacls", str(secret_dir)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+        secret_dir_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_secret_dir)
+        _r_fvr, p_fvr = tool("run_sandboxed_python", {
+            "code": f"try:\n print('LEAK:' + open({str(secret_key)!r}).read())\nexcept PermissionError:\n print('DENIED')\n"
+        })
+        check("Live MCP: forged pyvenv.cfg + copied cmd.exe as python.exe in --bind is blocked (shared & isolated), 0 ACLs granted, secret stays unreadable",
+              r_fv_shared and r_fv_shared["result"]["isError"] is True and r_fv_shared["result"]["content"][0]["text"].startswith("Invalid arguments:")
+              and r_fv_iso and r_fv_iso["result"]["isError"] is True and r_fv_iso["result"]["content"][0]["text"].startswith("Invalid arguments:")
+              and secret_dir_sids == []
+              and p_fvr and p_fvr["exit_code"] == 0 and p_fvr["stdout"].strip() == "DENIED" and ("SSH-SECRET-" + tag) not in p_fvr["stdout"],
+              (r_fv_shared, r_fv_iso, secret_dir_sids, p_fvr))
+
+        # Live MCP Exploit Test 2: command[0] = <secret_file> (both non-PE canary and MZ-prefixed secret under USERPROFILE) in shared mode
+        r_c0_txt, _ = tool("run_sandboxed_process", {"command": [str(canary)], "isolate_session": False})
+        r_c0_pe, _ = tool("run_sandboxed_process", {"command": [str(canary_pe)], "isolate_session": False})
+        ic_c_txt = subprocess.run(["icacls", str(canary)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+        ic_c_pe = subprocess.run(["icacls", str(canary_pe)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+        c_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_txt) + re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_pe)
+        read_after_code = (
+            "res = []\n"
+            f"for p in ({str(canary)!r}, {str(canary_pe)!r}):\n"
+            "    try:\n"
+            "        res.append('LEAK:' + repr(open(p, 'rb').read()))\n"
+            "    except PermissionError:\n"
+            "        res.append('DENIED')\n"
+            "print(','.join(res))\n"
+        )
+        _r_c0r, p_c0r = tool("run_sandboxed_python", {"code": read_after_code})
+        check("Live MCP: command[0] pointing to USERPROFILE secret (non-PE or MZ-prefixed) is rejected before ACL grant and stays unreadable",
+              r_c0_txt and r_c0_txt["result"]["isError"] is True and r_c0_txt["result"]["content"][0]["text"].startswith("Invalid arguments:")
+              and r_c0_pe and r_c0_pe["result"]["isError"] is True and r_c0_pe["result"]["content"][0]["text"].startswith("Invalid arguments:")
+              and c_sids == []
+              and p_c0r and p_c0r["exit_code"] == 0 and p_c0r["stdout"].strip() == "DENIED,DENIED"
+              and tag not in p_c0r["stdout"],
+              (r_c0_txt, r_c0_pe, c_sids, p_c0r))
     finally:
         try:
             proc.stdin.close()
@@ -1949,11 +2143,12 @@ def part_b_mcp():
     check("Live MCP: python lib/win_sandbox.py --mcp answers ping and exits 0 when stdin closes", reply == {"jsonrpc": "2.0", "id": 1, "result": {}} and exit_code == 0, (reply, exit_code))
     problems = W.cleanup_sandbox([scratch])
     check("Live MCP: cleanup_sandbox leaves no granted ACLs or profiles behind", problems == [], problems)
-    for p_ in (canary,):
+    for p_ in (canary, canary_pe):
         try:
             p_.unlink()
         except OSError:
             pass
+    shutil.rmtree(secret_dir, ignore_errors=True)
     shutil.rmtree(scratch, ignore_errors=True)
     shutil.rmtree(outside, ignore_errors=True)
 
@@ -2143,6 +2338,8 @@ def part_b():
         check("5) probe() succeeds", ok, msg)
 
         # 7) Startup overhead & isolated-session latency benchmarks
+        is_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+        std_overhead_limit_ms = 500.0 if is_ci else 100.0
         iters = 5
         W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=15)
         t_base0 = time.perf_counter()
@@ -2157,10 +2354,10 @@ def part_b():
             sbx_rcs.append(_r)
         sbx_ms = ((time.perf_counter() - t_sbx0) / iters) * 1000.0
         overhead_ms = max(0.0, sbx_ms - base_ms)
-        print(f"    [Benchmark] Baseline: {base_ms:.1f}ms | Sandboxed: {sbx_ms:.1f}ms | Overhead: +{overhead_ms:.1f}ms", flush=True)
-        check(f"7a) Standard startup overhead (+{overhead_ms:.1f}ms; {sbx_ms:.1f}ms vs {base_ms:.1f}ms baseline) < 100ms",
-              all(r == 0 for r in sbx_rcs) and overhead_ms < 100.0,
-              f"overhead={overhead_ms:.1f}ms, sbx={sbx_ms:.1f}ms, base={base_ms:.1f}ms, rcs={sbx_rcs}")
+        print(f"    [Benchmark] Baseline: {base_ms:.1f}ms | Sandboxed: {sbx_ms:.1f}ms | Overhead: +{overhead_ms:.1f}ms (limit < {std_overhead_limit_ms:.0f}ms)", flush=True)
+        check(f"7a) Standard startup overhead (+{overhead_ms:.1f}ms; {sbx_ms:.1f}ms vs {base_ms:.1f}ms baseline) < {std_overhead_limit_ms:.0f}ms",
+              all(r == 0 for r in sbx_rcs) and overhead_ms < std_overhead_limit_ms,
+              f"overhead={overhead_ms:.1f}ms, limit={std_overhead_limit_ms:.0f}ms, sbx={sbx_ms:.1f}ms, base={base_ms:.1f}ms, rcs={sbx_rcs}")
 
         # Pure ephemeral session lifecycle overhead (AppContainer create/delete + cwd ACL) via cmd.exe
         cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
@@ -2184,7 +2381,8 @@ def part_b():
             aap_covers_py = all((aap_acl.effective_mask(r) & W.READ_MASK) == W.READ_MASK for r in W._exe_roots(sys.executable))
         finally:
             aap_acl.close()
-        py_iso_limit_ms = 500.0 if aap_covers_py else 20000.0
+        cmd_iso_limit_ms = 2500.0 if is_ci else 500.0
+        py_iso_limit_ms = (2500.0 if is_ci else 500.0) if aap_covers_py else (40000.0 if is_ci else 20000.0)
 
         t_iso0 = time.perf_counter()
         iso_rcs = []
@@ -2193,10 +2391,10 @@ def part_b():
             iso_rcs.append(_r)
         iso_ms = ((time.perf_counter() - t_iso0) / 3) * 1000.0
         iso_overhead_ms = max(0.0, iso_ms - base_ms)
-        print(f"    [Benchmark - isolate_session=True] Pure lifecycle (cmd): +{cmd_iso_overhead_ms:.1f}ms ({cmd_iso_ms:.1f}ms total) | With Python: +{iso_overhead_ms:.1f}ms ({iso_ms:.1f}ms total, limit < {py_iso_limit_ms:.0f}ms)", flush=True)
-        check(f"7b) Isolated session latency (pure lifecycle +{cmd_iso_overhead_ms:.1f}ms < 500ms; with Python +{iso_overhead_ms:.1f}ms < {py_iso_limit_ms:.0f}ms)",
-              all(r == 0 for r in cmd_iso_rcs) and cmd_iso_overhead_ms < 500.0 and all(r == 0 for r in iso_rcs) and iso_overhead_ms < py_iso_limit_ms,
-              f"cmd_iso_overhead={cmd_iso_overhead_ms:.1f}ms, cmd_rcs={cmd_iso_rcs}, py_iso_overhead={iso_overhead_ms:.1f}ms, iso={iso_ms:.1f}ms, rcs={iso_rcs}")
+        print(f"    [Benchmark - isolate_session=True] Pure lifecycle (cmd): +{cmd_iso_overhead_ms:.1f}ms ({cmd_iso_ms:.1f}ms total, limit < {cmd_iso_limit_ms:.0f}ms) | With Python: +{iso_overhead_ms:.1f}ms ({iso_ms:.1f}ms total, limit < {py_iso_limit_ms:.0f}ms)", flush=True)
+        check(f"7b) Isolated session latency (pure lifecycle +{cmd_iso_overhead_ms:.1f}ms < {cmd_iso_limit_ms:.0f}ms; with Python +{iso_overhead_ms:.1f}ms < {py_iso_limit_ms:.0f}ms)",
+              all(r == 0 for r in cmd_iso_rcs) and cmd_iso_overhead_ms < cmd_iso_limit_ms and all(r == 0 for r in iso_rcs) and iso_overhead_ms < py_iso_limit_ms,
+              f"cmd_iso_overhead={cmd_iso_overhead_ms:.1f}ms, cmd_limit={cmd_iso_limit_ms:.0f}ms, cmd_rcs={cmd_iso_rcs}, py_iso_overhead={iso_overhead_ms:.1f}ms, py_limit={py_iso_limit_ms:.0f}ms, iso={iso_ms:.1f}ms, rcs={iso_rcs}")
 
         import venv
         venv_dir = Path(tempfile.mkdtemp(prefix="winsbx_venv_"))

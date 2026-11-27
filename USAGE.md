@@ -1,6 +1,6 @@
 [English](USAGE.md) | [Arabic version](USAGE.ar.md) · [Home](README.md) · [MCP & Multi-Language Hooks](INTEGRATION_HOOKS_WIN.md) · [Technical Architecture](WIN_SANDBOX.md) · [Security Policy](SECURITY.md)
 
-# Win-wrap (`wwrap`) Beginner & User Manual (`v0.1.0`)
+# Win-wrap (`wwrap`) Beginner & User Manual (`v0.1.1`)
 
 ### A step-by-step guide for first-time users and developers: verify your Windows PC, install or download `wwrap.exe`, use everyday CLI/Python/MCP options, and solve common issues.
 
@@ -40,7 +40,7 @@ python -B tests/test_win_sandbox.py
 ```
 
 - **[RUN_ME.bat](RUN_ME.bat)** automatically discovers installed Python `3.10–3.15` runtimes (even off `PATH`) and writes temporary redacted reports (`win_sandbox_report_py<XY>.txt` / `win_sandbox_field_report_py<XY>.txt`); pass `--no-pause` in CI or scripts.
-- Expect **`Result: PASS=188  FAIL=0  SKIP=0`** from `tests/test_win_sandbox.py` (and **`PASS=17  FAIL=0  SKIP=0`** from `run_win_sandbox_field_test.py`).
+- Expect **`Result: PASS=196  FAIL=0  SKIP=0`** from `tests/test_win_sandbox.py` (and **`PASS=17  FAIL=0  SKIP=0`** from `run_win_sandbox_field_test.py`).
 - On Linux or macOS, `tests/test_win_sandbox.py` and `run_win_sandbox_check.py` print a `SKIP` notice and exit `0` cleanly.
 
 ---
@@ -112,7 +112,7 @@ wwrap.exe --ro-bind C:\MyApp\bin\py_embed --bind C:\MyApp\job_scratch --cwd C:\M
 
 ```python
 from win_wrap import (
-    __version__,            # "0.1.0"
+    __version__,            # "0.1.1"
     run_process_windows,    # Run any Windows .exe or command line
     run_python_windows,     # Run Python code via stdin (never written to disk)
     run_python_core,        # Adapter for core.run_python orchestrators
@@ -188,7 +188,7 @@ Invoke via `wwrap`, `win-wrap`, `win-sandbox`, `python -m win_wrap`, or standalo
 | `--isolate-session` | `isolate_session=True` | One-shot disposable container profile (concurrency-safe via ancestor dedup & global NTFS DACL lock) |
 | `--mcp` | MCP stdio server | Expose `run_sandboxed_python`, `run_sandboxed_process` & `get_sandbox_policy` over JSON-RPC 2.0 |
 | `--cleanup` | `cleanup_sandbox()` | Sweep leftover temporary directories and orphaned session profiles |
-| `-V`, `--version` | — | Print `win-wrap 0.1.0` and exit `0` |
+| `-V`, `--version` | — | Print `win-wrap 0.1.1` and exit `0` |
 | `-h`, `--help` | — | Print CLI help and exit `0` |
 
 Invalid CLI flags, `--python` without `--mcp`, or missing `-- <command>` return exit code `2`. The CLI automatically forwards piped/redirected `stdin` (up to `MAX_CAPTURE_BYTES`, e.g. `echo print(1) | wwrap -- python -`, without hanging on `DEVNULL` or idle pipes) and emits UTF-8 on piped `stdout`/`stderr` even when `PYTHONUTF8`/`PYTHONIOENCODING` are unset. Optional runtime environment controls: `WIN_WRAP_MIRROR_SITE_PACKAGES=1` (include global `Lib\site-packages` in `py_mirror`) and `WIN_WRAP_DISABLE_SESSION_POOL=1` (disable background pre-warming for `isolate_session=True`).

@@ -7,7 +7,7 @@ _README = (_ROOT / "README.md").read_text(encoding="utf-8")
 
 setup(
     name="win-wrap",
-    version="0.1.0",
+    version="0.1.1",
     author="Youssef Osama",
     description="Native, zero-dependency Windows process sandbox inspired by Linux bubblewrap (bwrap).",
     long_description=_README,

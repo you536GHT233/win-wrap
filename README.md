@@ -1,6 +1,6 @@
 [English](README.md) | [Arabic version](README.ar.md) · [Usage Manual](USAGE.md) · [MCP & Multi-Language Hooks](INTEGRATION_HOOKS_WIN.md) · [Technical Architecture](WIN_SANDBOX.md) · [Security Policy](SECURITY.md)
 
-# Win-wrap (`wwrap`) v0.1.0
+# Win-wrap (`wwrap`) v0.1.1
 
 ### Run Windows executables, Python scripts, and AI agent tools with bounded user-mode permissions — zero external dependencies, no Docker, no VM, and no Administrator rights.
 
@@ -105,7 +105,7 @@ Exposes `run_sandboxed_python`, `run_sandboxed_process`, and `get_sandbox_policy
 
 ## Use Cases
 
-- **AI Agents & MCP Hosts (`wwrap --mcp`)**: confine LLM-generated scripts and commands with operator-enforced folder rules and hard memory/time caps (`24.88 calls/s` on Win11; `10.99–17.03 calls/s` on Win10). For repeated runs, keep a persistent `--mcp` or Python host process alive instead of spawning a fresh CLI process per call.
+- **AI Agents & MCP Hosts (`wwrap --mcp`)**: confine LLM-generated scripts and commands with operator-enforced folder rules and hard memory/time caps (`25.72 calls/s` on Win11; `11.05–16.31 calls/s` on Win10). For repeated runs, keep a persistent `--mcp` or Python host process alive instead of spawning a fresh CLI process per call.
 - **Bundling Inside Non-Python Apps (`wwrap.exe`)**: ship a standalone `--onedir` or Nuitka bundle with C#, Rust, Go, C++, Node.js, or Electron desktop apps without requiring Python on customer machines.
 - **Python Plugins & Automated Graders (`import win_wrap`)**: isolate evaluator scripts and data processors inline (`~10–13 ms` warm shared overhead on Win11; pre-warmed `isolate_session` pool for fast disposable runs).
 - **Terminal, Automation & CI (`wwrap` / `win-wrap`)**: wrap compilers, formatters, archives, or CLI utilities cleanly under standard user accounts.
@@ -132,7 +132,7 @@ For full Win32 struct layouts, ACL bitmasks (`0xFF`, `0x001200A9`, `0x001301FF`)
 > The test suite runner is **`python tests/test_win_sandbox.py`** (or `python -B tests/test_win_sandbox.py`), **not `unittest discover`**, and **requires Windows 10 or Windows 11 (x64)**. When invoked on Linux or macOS, both `tests/test_win_sandbox.py` and `run_win_sandbox_check.py` detect `sys.platform != "win32"`, print a `SKIP` notice, and exit cleanly with code `0`.
 
 ```powershell
-# Standalone self-test suite (188 checks: ABI/mocked kernel + live OS confinement & MCP)
+# Standalone self-test suite (196 checks: ABI/mocked kernel + live OS confinement & MCP)
 python -B tests/test_win_sandbox.py
 
 # Full diagnostic report + test runner (writes redacted per-version report)
@@ -142,13 +142,13 @@ python -B run_win_sandbox_check.py
 python -B run_win_sandbox_field_test.py
 ```
 
-Or double-click **[RUN_ME.bat](RUN_ME.bat)** (pass `--no-pause` in CI or scripts) to auto-discover all installed Python `3.10–3.15` runtimes on Windows (even off `PATH`) and run both verification suites sequentially. Verified **`PASS=188 FAIL=0 SKIP=0`** + **`PASS=17 FAIL=0 SKIP=0`** on Windows 11 (`Python 3.13.15`) and **`PASS=165 FAIL=0 SKIP=0`** + **`PASS=17 FAIL=0 SKIP=0`** across 7 Windows 10 (`Python 3.10–3.15`, prior run) non-admin installs. Provided "AS IS" under the [MIT License](LICENSE).
+Or double-click **[RUN_ME.bat](RUN_ME.bat)** (pass `--no-pause` in CI or scripts) to auto-discover all installed Python `3.10–3.15` runtimes on Windows (even off `PATH`) and run both verification suites sequentially. Verified **`PASS=196 FAIL=0 SKIP=0`** + **`PASS=17 FAIL=0 SKIP=0`** on Windows 11 (`Python 3.13.15`, `14.0s` field) and across **7 Windows 10 non-admin Python installs (`3.10.11`, `3.11.9`, `3.12.10` ×2, `3.14.10`, `3.15.2` ×2; `33–35s` check, `17.5–19.3s` field)**. Provided "AS IS" under the [MIT License](LICENSE).
 
 ---
 
 ## Roadmap
 
-Planned post-`0.1.0` capabilities:
+Planned post-`0.1.x` capabilities:
 
 - **Opt-in Interactive / GUI / PowerShell Mode**: Explicit flags to relax `JOB_OBJECT_UILIMIT_ALL` (`0xFF`) or attach a ConPTY (`--pty`) when wrapping interactive console tools, PowerShell scripts, or controlled GUI workflows.
 - **Stricter Isolation Profiles**: Support for Less Privileged AppContainer (`--lpac`) profiles to further reduce default `ALL APPLICATION PACKAGES` read visibility on Windows 10/11.
@@ -166,4 +166,4 @@ Planned post-`0.1.0` capabilities:
 | [WIN_SANDBOX.md](WIN_SANDBOX.md) | [WIN_SANDBOX.ar.md](WIN_SANDBOX.ar.md) | Deep Win32 architecture, hex ACL masks, `py_mirror` internals, full Win10/Win11 benchmarks |
 | [SECURITY.md](SECURITY.md) | [SECURITY.ar.md](SECURITY.ar.md) | Supported versions, threat model, boundaries, private vulnerability reporting |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING.ar.md](CONTRIBUTING.ar.md) | Contributor rules, fail-closed checks, PR workflow |
-| [CHANGELOG.md](CHANGELOG.md) | [CHANGELOG.ar.md](CHANGELOG.ar.md) | Release history and verified compatibility notes (`0.1.0`) |
+| [CHANGELOG.md](CHANGELOG.md) | [CHANGELOG.ar.md](CHANGELOG.ar.md) | Release history and verified compatibility notes (`0.1.1`) |

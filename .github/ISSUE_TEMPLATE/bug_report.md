@@ -20,7 +20,7 @@ Before pasting `win_sandbox_report_py<XY>.txt` or `win_sandbox_field_report_py<X
 - Python install location (`AppData`, `Program Files`, `WindowsApps`, or `venv`):
 - Running inside a virtual environment (`venv`): yes / no
 - Invocation mode (`import win_wrap`, `import win_sandbox`, `wwrap`, `python -m win_wrap`, `--mcp`):
-- Win-wrap version (`wwrap --version`): `0.1.0`
+- Win-wrap version (`wwrap --version`): `0.1.1`
 
 ## Summary
 

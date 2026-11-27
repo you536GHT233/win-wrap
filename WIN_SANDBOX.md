@@ -1,6 +1,6 @@
 [English](WIN_SANDBOX.md) | [Arabic version](WIN_SANDBOX.ar.md) · [Home](README.md) · [Beginner & API Manual](USAGE.md) · [MCP & Multi-Language Hooks](INTEGRATION_HOOKS_WIN.md) · [Security Policy](SECURITY.md)
 
-# Deep Technical Architecture & Reference `Win-wrap` (`wwrap`) — `v0.1.0`
+# Deep Technical Architecture & Reference `Win-wrap` (`wwrap`) — `v0.1.1`
 
 ### Detailed engineering specification of the four Windows kernel defense layers, non-admin `py_mirror` staging, Win32 API execution sequence, and full empirical Windows 10 & 11 benchmark tables.
 
@@ -124,7 +124,7 @@ Across all tested **Windows 10 x64** (`3.10.11`–`3.15.2`) and **Windows 11 x64
 
 ## 5. Known Operational Boundaries and Compatibility Disclaimer
 
-- **Tested Platforms & Disclaimer**: Verified under non-admin accounts on **Windows 11 (`x64`, `Python 3.13.15`: `PASS=188 FAIL=0` + `PASS=17 FAIL=0`)** and **Windows 10 (`x64`, 7 Python installs `3.10.11–3.15.2`, prior run: `PASS=165 FAIL=0` + `PASS=17 FAIL=0`)** covering `%LOCALAPPDATA%`, custom `C:\`, `venv` (`max_processes >= 2`), Node.js v24 as an external `--mcp` host, and standalone PyInstaller `--onedir` `wwrap.exe` (`17.17 MiB`, `~140 ms` warm from a Python-less `.NET 10` host). Provided "AS IS" under the [MIT License](LICENSE); always run `python -B run_win_sandbox_check.py` and `python -B run_win_sandbox_field_test.py` (or [RUN_ME.bat](RUN_ME.bat)) on target machines before production deployment.
+- **Tested Platforms & Disclaimer**: Verified under non-admin accounts on **Windows 11 (`x64`, `Python 3.13.15`: `PASS=196 FAIL=0` + `PASS=17 FAIL=0`, `14.0s`)** and **Windows 10 (`x64`, 7 Python installs across 5 versions `3.10.11–3.15.2`: `PASS=196 FAIL=0` + `PASS=17 FAIL=0`, `17.5–19.3s`)** covering `%LOCALAPPDATA%`, custom `C:\`, `venv` (`max_processes >= 2`), Node.js v24 as an external `--mcp` host, and standalone PyInstaller `--onedir` `wwrap.exe` (`17.17 MiB`, `~140 ms` warm from a Python-less `.NET 10` host). Provided "AS IS" under the [MIT License](LICENSE); always run `python -B run_win_sandbox_check.py` and `python -B run_win_sandbox_field_test.py` (or [RUN_ME.bat](RUN_ME.bat)) on target machines before production deployment.
 - **Kernel Boundaries & Win32 Error Codes**: Shares the host kernel and system directories readable by `ALL APPLICATION PACKAGES` (`S-1-15-2-1` such as `C:\Windows\System32` and `C:\Program Files`, not Linux namespaces or hypervisor VMs); cannot nest inside an already-confined AppContainer (`error 87`); rejects `\??\`, `\\.\`, `\\?\UNC\`, `\\?\Volume`, drive-relative `C:foo`, NTFS ADS (`:stream`), NUL bytes, and explicit nonexistent `--cwd` pre-launch with `EXIT_SANDBOX` (`125`); long paths (`> 260` chars) work in `--bind`/`--ro-bind` when `LongPathsEnabled=1` and fail closed with `rc=125` (`Win32 error 267`) in `--cwd` due to Windows' `CreateProcessW` `lpCurrentDirectory` limit; non-Python `.exe` targets grant `READ_MASK` (`0x001200A9`) strictly on `[exe]` unless `--ro-bind` / `read_dirs` covers sibling DLLs (missing sibling DLL fails with `0xC0000135` or `0xC0000142` and suggests `--ro-bind`, whereas `0xC0000142` on an already-bound directory identifies `USER32.dll`/`SHELL32.dll`/`WinSta0` AppContainer incompatibility); GUI/`user32.dll`/profile/WMI-dependent tools (including `node.exe` as a guest—Node.js is supported as an **external host** calling `wwrap`/`--mcp`—interactive `powershell.exe`, `pwsh.exe`, `certutil.exe`, `robocopy.exe`, `where.exe`, and WMI `platform.*` queries) are unsupported and may fail init (`0xC0000142` / `0x8007045A` / `0xC06D007E`) under AppContainer / `JOB_OBJECT_UILIMIT_ALL` (`0xFF`)—especially on Windows 10—even if minimal non-interactive calls like `powershell.exe -NoProfile` or `platform.system()` succeed on newer Windows 11 / Python 3.13+ builds, whereas console binaries and `os.name` / `sys.platform` work reliably across versions. In shared mode (`win_sandbox.v1`), `--ro-bind` grants inheritable `(OI)(CI)(RX)` ACEs that stay cached until `--cleanup` (and if `--cleanup` deletes `win_sandbox.v1` externally, the engine rebuilds the shared profile once automatically on `Win32 error 2`); launch `--mcp` with `--isolate-session` for strict per-call ACL revocation backed by the pre-warmed ephemeral pool, ancestor deduplication, and `_AclPathLock` (and pass `--python <path>` when running frozen `wwrap.exe --mcp` to enable `run_sandboxed_python`).
 
 ---
@@ -179,7 +179,7 @@ wwrap --mcp [--ro-bind <dir>] [--bind <dir>] [--cwd <dir>] [--python <path>] [--
 | `--isolate-session` | Ephemeral one-shot AppContainer SID deleted after exit |
 | `--mcp` | Zero-dependency JSON-RPC 2.0 MCP server (`run_sandboxed_python`, `run_sandboxed_process`, `get_sandbox_policy` with `python_available`, `duration_ms`, and `sandbox_error`) |
 | `--cleanup` | Clean leftover sandbox temp directories and profiles |
-| `-V`, `--version` | Print `win-wrap 0.1.0` and exit |
+| `-V`, `--version` | Print `win-wrap 0.1.1` and exit |
 | `-h`, `--help` | Display CLI usage |
 
 ### Optional Environment Controls
@@ -193,15 +193,15 @@ wwrap --mcp [--ro-bind <dir>] [--bind <dir>] [--cwd <dir>] [--python <path>] [--
 
 ## 7. Self-Test and Diagnostic Suite
 
-[run_win_sandbox_check.py](run_win_sandbox_check.py) executes **188 verification checks** (`PASS=188 FAIL=0 SKIP=0`, writing redacted `win_sandbox_report_py<XY>[_N].txt`), [run_win_sandbox_field_test.py](run_win_sandbox_field_test.py) runs **17 real-world field checks** (`PASS=17 FAIL=0 SKIP=0`, `win_sandbox_field_report_py<XY>[_N].txt`), and [RUN_ME.bat](RUN_ME.bat) (`--all-pythons`, optional `--no-pause`) discovers all Python `3.10–3.15` installs even off `PATH`:
+[run_win_sandbox_check.py](run_win_sandbox_check.py) executes **196 verification checks** (`PASS=196 FAIL=0 SKIP=0`, writing redacted `win_sandbox_report_py<XY>[_N].txt`), [run_win_sandbox_field_test.py](run_win_sandbox_field_test.py) runs **17 real-world field checks** (`PASS=17 FAIL=0 SKIP=0`, `win_sandbox_field_report_py<XY>[_N].txt`), and [RUN_ME.bat](RUN_ME.bat) (`--all-pythons`, optional `--no-pause`) discovers all Python `3.10–3.15` installs even off `PATH`:
 
 | Category Range | Coverage |
 | :--- | :--- |
-| **A-1 to A-4** | Win32 x64 structs vs. Windows SDK, `0xFF` UI constants, 38 Win32 64-bit pointer signatures, AST stdlib-only audit |
-| **A-5 to A-8** | Env blocks/pure-Python CRT quoting/`path_map`/guards, mocked kernel byte-level launch order, `CancelIoEx` & zero-leak fail-closed behavior |
-| **A-9 to A-12** | Timeouts/bounded capture, `run_python_core` contract, process runner & CLI, `%TEMP%` locks, `_AclPathLock` (`WAIT_ABANDONED`), ancestor dedup, `\??\` / `\\.\` / `C:foo` / ADS raw-path guard, fail-closed `--cwd`, ephemeral pool drain, 8.3 & NTFS junction (`0x0400`) rejection |
-| **A-13 to A-15** | `STATE_DIR` / lean `py_mirror` (`site-packages` opt-in) / crash-safe `pyvenv.cfg` recovery, `--mcp` JSON-RPC `oneOf` / frozen `--python` / ADS & `\??\` / 8.3 policy, `0.1.0` & non-mutating `win_wrap` import |
-| **B & B-MCP** | Live AppContainer confinement: TCP/UDP/loopback blocks, OOM & fork-bomb kills, `%USERPROFILE%` & live `mklink /J` junction blocks, CLI `stdin`/UTF-8/ADS/`\??\`, 4-thread `isolate_session` + nested Arabic `.venv` DACL concurrency, `7a`/`7b` benchmarks, `venv`, cleanup |
+| **A-1 to A-4** | Win32 x64 structs vs. Windows SDK, `0xFF` UI constants, 39 Win32 64-bit pointer signatures, AST stdlib-only audit |
+| **A-5 to A-8** | Env blocks/pure-Python CRT quoting/`path_map`/fail-closed protected-root guards (`GetWindowsDirectoryW` + missing `USERPROFILE`), mocked kernel byte-level launch order, `CancelIoEx` & zero-leak fail-closed behavior |
+| **A-9 to A-12** | Timeouts/bounded capture, `run_python_core` contract, process runner & CLI, `%TEMP%` locks, `_AclPathLock` (`WAIT_ABANDONED`), ancestor dedup, `\??\` / `\\.\` / `C:foo` / ADS raw-path guard, pre-ACL PE `MZ` & `pyvenv.cfg` guard, shared-mode ACL rollback on `CreateProcessW` failure, fail-closed `--cwd`, ephemeral pool drain, 8.3 & NTFS junction (`0x0400`) rejection |
+| **A-13 to A-15** | `STATE_DIR` / lean `py_mirror` (`site-packages` opt-in) / crash-safe `pyvenv.cfg` recovery, `--mcp` JSON-RPC `oneOf` / frozen `--python` / strict `command[0]` & `pyvenv.cfg` allowlist / ADS & `\??\` / 8.3 policy, `0.1.1` & non-mutating `win_wrap` import |
+| **B & B-MCP** | Live AppContainer confinement: TCP/UDP/loopback blocks, OOM & fork-bomb kills, `%USERPROFILE%` & live `mklink /J` junction blocks, live MCP forged `pyvenv.cfg` & `command[0]` exploit regression tests, CLI `stdin`/UTF-8/ADS/`\??\`, 4-thread `isolate_session` + nested Arabic `.venv` DACL concurrency, `7a`/`7b` benchmarks, `venv`, cleanup |
 
 ---
 
@@ -209,63 +209,63 @@ wwrap --mcp [--ro-bind <dir>] [--bind <dir>] [--cwd <dir>] [--python <path>] [--
 
 All measurements were collected under non-admin user accounts (`Administrator: False`) using local workloads and closed `127.0.0.1` loopback sinks with zero external network traffic.
 
-### A. Cross-OS & Multi-Python Verification Matrix (`188/188` Win11; `165/165` Win10 prior run + `17/17`)
+### A. Cross-OS & Multi-Python Verification Matrix (`196/196` + `17/17` Across All 8 Environments)
 
 | OS & Install Type | Python | Exec Mode (Stage 5) | Check / Time | `7a` Shared Overhead | `7b` Pure `cmd` ISO | `7b` Py ISO (Warm) | Field (`17`) / Time |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Win11 x64** (`User AppData`) | `3.13.15` | Direct -> lean `py_mirror` (iso) | `188/0` | **`+14.4 ms`** (`41.6` vs `27.2`) | **`+28.7 ms`** (`46.1`) | **`+35.2 ms`** (`62.5`)* | `17/0` (`13.4s`) |
-| **Win10 x64** (`Custom C:\`) | `3.10.11` | `py_mirror` (both modes) | `165/0` (`27s`) | `+26.5 ms` (`58.9` vs `32.4`) | `+50.7 ms` (`63.5`) | `+60.7 ms` (`93.1`) | `17/0` (`22.6s`) |
-| **Win10 x64** (`Custom C:\`) | `3.11.9` | `py_mirror` (both modes) | `165/0` (`26s`) | `+25.8 ms` (`52.3` vs `26.5`) | `+55.8 ms` (`68.6`) | `+59.3 ms` (`85.7`) | `17/0` (`21.0s`) |
-| **Win10 x64** (`Custom C:\` #1) | `3.12.10` | `py_mirror` (both modes) | `165/0` (`27s`) | `+25.0 ms` (`54.7` vs `29.6`) | `+54.4 ms` (`66.5`) | `+54.8 ms` (`84.4`) | `17/0` (`22.1s`) |
-| **Win10 x64** (`Custom C:\` #2) | `3.12.10` | `py_mirror` (both modes) | `165/0` (`27s`) | `+25.2 ms` (`56.2` vs `30.9`) | `+52.6 ms` (`64.8`) | `+58.6 ms` (`89.6`) | `17/0` (`21.3s`) |
-| **Win10 x64** (`Custom C:\`) | `3.14.10` | `py_mirror` (both modes) | `165/0` (`28s`) | `+25.6 ms` (`61.9` vs `36.4`) | `+56.3 ms` (`68.6`) | `+50.6 ms` (`87.0`) | `17/0` (`23.6s`) |
-| **Win10 x64** (`Custom C:\`) | `3.15.2` | `py_mirror` (both modes) | `165/0` (`27s`) | `+27.2 ms` (`57.4` vs `30.2`) | `+50.7 ms` (`63.1`) | `+54.4 ms` (`84.6`) | `17/0` (`23.0s`) |
-| **Win10 x64** (`pymanager`) | `3.15.2` | Direct (shared) / `py_mirror` (iso) | `165/0` (`32s`) | `+24.2 ms` (`55.3` vs `31.1`) | `+57.5 ms` (`69.4`) | `+1953.4 ms` (`1984.5` cold -> `110.95` warm) | `17/0` (`23.6s`) |
+| **Win11 x64** (`User AppData`) | `3.13.15` | Direct -> lean `py_mirror` (iso) | `196/0` | **`+12.8 ms`** (`36.5` vs `23.7`) | **`+24.1 ms`** (`38.7`) | **`+27.7 ms`** (`51.4`)* | `17/0` (`14.0s`) |
+| **Win10 x64** (`Custom C:\`) | `3.10.11` | `py_mirror` (both modes) | `196/0` (`35s`) | `+27.9 ms` (`60.5` vs `32.6`) | `+40.5 ms` (`53.3`) | `+45.8 ms` (`78.4`) | `17/0` (`19.3s`) |
+| **Win10 x64** (`Custom C:\`) | `3.11.9` | `py_mirror` (both modes) | `196/0` (`33s`) | `+27.3 ms` (`54.0` vs `26.7`) | `+39.1 ms` (`51.4`) | `+43.8 ms` (`70.5`) | `17/0` (`17.5s`) |
+| **Win10 x64** (`Custom C:\` #1) | `3.12.10` | `py_mirror` (both modes) | `196/0` (`34s`) | `+27.1 ms` (`55.9` vs `28.8`) | `+37.6 ms` (`49.8`) | `+44.8 ms` (`73.7`) | `17/0` (`18.0s`) |
+| **Win10 x64** (`Custom C:\` #2) | `3.12.10` | `py_mirror` (both modes) | `196/0` (`34s`) | `+27.5 ms` (`56.1` vs `28.6`) | `+39.0 ms` (`51.3`) | `+50.1 ms` (`78.7`) | `17/0` (`18.0s`) |
+| **Win10 x64** (`Custom C:\`) | `3.14.10` | `py_mirror` (both modes) | `196/0` (`35s`) | `+26.7 ms` (`60.4` vs `33.7`) | `+38.7 ms` (`51.1`) | `+47.4 ms` (`81.1`) | `17/0` (`18.3s`) |
+| **Win10 x64** (`Custom C:\`) | `3.15.2` | `py_mirror` (both modes) | `196/0` (`35s`) | `+27.2 ms` (`57.8` vs `30.7`) | `+40.0 ms` (`53.0`) | `+44.7 ms` (`75.4`) | `17/0` (`18.2s`) |
+| **Win10 x64** (`pymanager`) | `3.15.2` | Direct (shared) / `py_mirror` (iso) | `196/0` (`35s`) | `+25.9 ms` (`56.2` vs `30.3`) | `+38.8 ms` (`50.9`) | `+2000.0 ms` (`2030.3` cold -> `95.28` warm) | `17/0` (`18.6s`) |
 
 *\*With lean `py_mirror` (`site-packages` excluded by default), cold mirror creation on this Win11 host dropped from `11,488` files / `395 MB` (`~84 s`) to `825` files / `38.67 MB` (`~7.9 s`).*
 
-### B. Windows 11 (`Python 3.13.15`) Multi-Binary, Profiling & MCP Telemetry (`13.8s` Field Run)
+### B. Windows 11 (`Python 3.13.15`) Multi-Binary, Profiling & MCP Telemetry (`14.0s` Field Run)
 
 #### 1. Multi-Binary Field Benchmarks (`run_win_sandbox_field_test.py`)
 
 | Workload (10 warm runs; `py_iso` n=3; `py_cli` n=5) | Raw Host Mean | Shared Sandboxed Mean | Shared Delta | `isolate_session` / CLI Mean |
 | :--- | :--- | :--- | :--- | :--- |
-| **Python 3.13.15 (2000x SHA-256)** | `38.29 ms` (`p50 35.07`, `p95 44.86`) | **`51.26 ms`** (`p50 50.61`, `p95 53.33`) | **`+12.97 ms`** | **`70.15 ms`** (`iso`, `p95 71.54`) / **`153.59 ms`** (`CLI`*, down from `187.94 ms`) |
-| **Windows `cmd.exe` Shell** | `13.05 ms` (`p50 13.00`, `p95 13.42`) | **`26.25 ms`** (`p50 26.08`, `p95 27.36`) | **`+13.20 ms`** | **`35.73 ms`** (`p50 36.19`, `p95 37.69`; down from `50.00 ms`) |
-| **Native `curl.exe --version`** | `11.29 ms` (`p50 11.26`, `p95 11.80`) | **`24.27 ms`** (`p50 24.08`, `p95 25.45`) | **`+12.98 ms`** | **`34.25 ms`** (`p50 34.19`, `p95 35.66`; down from `47.07 ms`) |
-| **Native `tar.exe` (150 KB archive)** | `13.88 ms` (`p50 13.75`, `p95 14.27`) | **`25.02 ms`** (`p50 24.86`, `p95 25.82`) | **`+11.14 ms`** | **`42.76 ms`** (`p50 40.85`, `p95 48.60`; down from `51.82 ms`) |
-| **20-call stdio MCP Burst (`tools/call`)** | - | **`40.18 ms`** / call (`p50 37.88`, `p95 42.88`) | - | **`24.88 calls/s`** (`0.804 s` total), `19.68 MB` WS (`11.25 MB` private) |
-| **4 Parallel Sandboxed Workers** | - | **`97.19 ms` total** | - | All 4 exited `0` concurrently |
+| **Python 3.13.15 (2000x SHA-256)** | `35.56 ms` (`p50 34.49`, `p95 38.45`) | **`51.66 ms`** (`p50 51.13`, `p95 54.41`) | **`+16.10 ms`** | **`73.86 ms`** (`iso`, `p95 71.79`) / **`166.85 ms`** (`CLI`*) |
+| **Windows `cmd.exe` Shell** | `12.64 ms` (`p50 12.57`, `p95 12.94`) | **`25.64 ms`** (`p50 25.50`, `p95 26.62`) | **`+13.00 ms`** | **`37.53 ms`** (`p50 36.82`, `p95 39.05`) |
+| **Native `curl.exe --version`** | `10.95 ms` (`p50 10.89`, `p95 11.12`) | **`23.99 ms`** (`p50 23.43`, `p95 25.43`) | **`+13.04 ms`** | **`36.42 ms`** (`p50 35.34`, `p95 43.75`) |
+| **Native `tar.exe` (150 KB archive)** | `13.73 ms` (`p50 13.80`, `p95 14.31`) | **`26.44 ms`** (`p50 25.20`, `p95 28.30`) | **`+12.71 ms`** | **`51.66 ms`** (`p50 50.85`, `p95 52.22`) |
+| **20-call stdio MCP Burst (`tools/call`)** | - | **`38.87 ms`** / call (`p50 36.94`, `p95 38.49`) | - | **`25.72 calls/s`** (`0.778 s` total), `19.88 MB` WS (`12.24 MB` private) |
+| **4 Parallel Sandboxed Workers** | - | **`96.32 ms` total** | - | All 4 exited `0` concurrently |
 
-*\*`CLI` timing (`153.59 ms`) includes spawning an outer `python.exe -m win_wrap` host process; lazy stdlib imports cut `import win_sandbox` from `261.89 ms` to `82.30 ms` (`3.2x` faster) and direct script CLI from `358.68 ms` to `124.33 ms` (`2.9x` faster).*
+*\*`CLI` timing includes spawning an outer `python.exe -m win_wrap` host process; lazy stdlib imports cut `import win_sandbox` from `261.89 ms` to `82.30 ms` (`3.2x` faster) and direct script CLI from `358.68 ms` to `124.33 ms` (`2.9x` faster).*
 
 #### 2. Measured Overhead Breakdown & Before/After Profiling (Win11 `Python 3.13.15`)
 
 | Task / Metric | Before Optimization | After Optimization | Notes & Cost Distribution |
 | :--- | :--- | :--- | :--- |
 | **`import win_sandbox` / `import win_wrap`** | `261.89 ms` / `188.32 ms` | **`82.30 ms`** / **`86.89 ms`** | **`3.2x`** / **`2.2x`** faster (lazy `json`/`shutil`/`tempfile`, zero `re`/`subprocess`, fast `_resolve_state_dir`) |
-| **CLI (`python -B lib/win_sandbox.py` / `-m win_wrap`)** | `358.68 ms` / `187.94 ms` | **`124.33 ms`** / **`153.59 ms`** | **`2.9x`** faster direct script; **`-18.3%`** module CLI (`-34.35 ms`) |
-| **Shared Sandbox Overhead (`~11.1–13.2 ms` delta)** | `path_validate 2.17 ms`, `unrecord/rmdir 0.96 ms` | **`path_validate 0.39 ms`, `unrecord/rmdir 0.40 ms`** | `~75%` of total delta is irreducible Windows kernel AppContainer `CreateProcessW` (`~4.4 ms`) + container init/teardown; Python side `< 2 ms` |
+| **CLI (`python -B lib/win_sandbox.py` / `-m win_wrap`)** | `358.68 ms` / `187.94 ms` | **`124.33 ms`** / **`153.59–166.85 ms`** | **`2.9x`** faster direct script; lazy stdlib imports cut module CLI overhead |
+| **Shared Sandbox Overhead (`~12.7–13.0 ms` delta)** | `path_validate 2.17 ms`, `unrecord/rmdir 0.96 ms` | **`path_validate 0.39 ms`, `unrecord/rmdir 0.40 ms`** | `~75%` of total delta is irreducible Windows kernel AppContainer `CreateProcessW` (`~4.4 ms`) + container init/teardown; Python side `< 2 ms` |
 | **`isolate_session=True` (`cmd.exe`, `cwd=None`)** | `102.96 ms` (`47.3 ms` sync profile/fsync lifecycle) | **`33.21 ms`** (`med 31.79 ms`, `+5.2 ms` over shared) | **`3.1x`** faster via 3-slot pre-warm pool + async profile retirement |
-| **`isolate_session=True` (Persistent `cwd`: `cmd` / `curl` / `tar`)** | `50.00` / `47.07` / `51.82 ms` | **`35.73`** / **`34.25`** / **`42.76 ms`** | **`-28.5%`** / **`-27.2%`** / **`-17.5%`** (sync host ACE revoke + instant `unlink` + async profile delete) |
+| **`isolate_session=True` (Persistent `cwd`: `cmd` / `curl` / `tar`)** | `50.00` / `47.07` / `51.82 ms` | **`37.53`** / **`36.42`** / **`51.66 ms`** | Sync host ACE revoke + instant `unlink` + async profile delete |
 | **`py_mirror` Cold Staging (Win11 Dev Host)** | `11,488` files / `395 MB` / `~84 s` | **`825` files / `38.67 MB` / `~7.9 s`** | **`>10x`** faster, **`-93%`** files, **`-90%`** disk (`Lib\site-packages` excluded by default) |
-| **`--mcp` Server RAM / CPU Lifecycle** | `19.80 MB` WS (`11.36 MB` priv), `24.01/s` | **`17.46 -> 19.68 MB` WS (`11.14 -> 11.25 MB` priv, `21.80 MB` peak)** | **`24.88 calls/s`** (`0.804 s` for 20 calls; CPU `93.75 ms` idle -> `203.12 ms` burst -> `234.38 ms` post-attack) |
-| **Field `venv` / Exfiltration / Attacks (Win11)** | `venv` + exfil + `71 ms` mem bomb | **`venv` create `11.17 ms` (`385.52 ms` probe); exfil `70.74 -> 613.67 ms` (`0 B`); mem bomb `67 ms`; CPU kill `2.01 s`** | Full `17/17` suite finished in **`13.8 s`** (down from `14.3 s`) |
+| **`--mcp` Server RAM / CPU Lifecycle** | `19.80 MB` WS (`11.36 MB` priv), `24.01/s` | **`17.84 -> 19.88 MB` WS (`11.85 -> 12.24 MB` priv, `24.61 MB` peak)** | **`25.72 calls/s`** (`0.778 s` for 20 calls; CPU `125.0 ms` idle -> `296.88 ms` burst -> `343.75 ms` post-attack) |
+| **Field `venv` / Exfiltration / Attacks (Win11)** | `venv` + exfil + `71 ms` mem bomb | **`venv` create `9.05 ms` (`396.5 ms` probe); exfil `75.83 -> 613.08 ms` (`0 B`); mem bomb `66 ms`; CPU kill `2.02 s`** | Full `17/17` suite finished in **`14.0 s`** |
 
-### C. Windows 10 Multi-Version Field Benchmarks (`3.10.11` to `3.15.2`, 7 Installs)
+### C. Windows 10 Multi-Version Field Benchmarks (`3.10.11` to `3.15.2`, 7 Installs Across 5 Versions)
 
 | Python | `venv` create | Exfil Raw -> Sbx | Py Raw -> Shared -> Iso -> CLI | `cmd` Raw / Sh / Iso | `curl` Raw / Sh / Iso | `tar` Raw / Sh / Iso | MCP 20-call Rate | MCP RAM Idle -> Attack (Peak) | Mem Bomb / CPU Kill | 4 Parallel |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`3.10.11`** | `14.29 ms` | `195.37` -> `712.39 ms` | `70.59` -> `96.79` -> `134.03` -> `353.47 ms` | `10.98` / `35.38` / `63.42 ms` | `10.85` / `34.17` / `59.58 ms` | `12.90` / `34.55` / `67.57 ms` | **`10.99/s`** (`90.96 ms` / `1.819 s`) | `15.20` -> `16.98` (`18.42` MB, `11.91` priv) | `95 ms` / `2.02 s` | `160.62 ms` |
-| **`3.11.9`** | `18.83 ms` | `136.51` -> `667.46 ms` | `40.20` -> `66.53` -> `98.61` -> `319.43 ms` | `9.80` / `35.24` / `62.26 ms` | `10.51` / `34.17` / `60.39 ms` | `12.98` / `34.65` / `65.68 ms` | **`17.03/s`** (`58.72 ms` / `1.175 s`) | `16.34` -> `18.00` (`20.02` MB, `11.20` priv) | `62 ms` / `2.02 s` | `117.45 ms` |
-| **`3.12.10` #1** | `23.83 ms` | `161.13` -> `690.39 ms` | `42.04` -> `68.24` -> `102.10` -> `368.90 ms` | `11.13` / `35.58` / `61.16 ms` | `10.68` / `34.05` / `59.25 ms` | `12.92` / `34.20` / `63.92 ms` | **`16.37/s`** (`61.08 ms` / `1.222 s`) | `16.91` -> `18.56` (`19.52` MB, `11.61` priv) | `65 ms` / `2.01 s` | `122.79 ms` |
-| **`3.12.10` #2** | `19.04 ms` | `163.55` -> `696.56 ms` | `43.12` -> `68.55` -> `107.09` -> `368.29 ms` | `11.11` / `36.49` / `63.41 ms` | `10.99` / `33.99` / `65.94 ms` | `12.97` / `34.08` / `67.34 ms` | **`16.28/s`** (`61.41 ms` / `1.228 s`) | `16.83` -> `18.56` (`19.27` MB, `11.64` priv) | `66 ms` / `2.01 s` | `125.38 ms` |
-| **`3.14.10`** | `20.59 ms` | `181.94` -> `705.82 ms` | `49.43` -> `72.24` -> `111.83` -> `407.60 ms` | `10.03` / `35.26` / `61.56 ms` | `10.43` / `33.89` / `60.52 ms` | `12.91` / `34.07` / `64.87 ms` | **`15.63/s`** (`63.99 ms` / `1.280 s`) | `18.82` -> `20.41` (`21.93` MB, `13.64` priv) | `333 ms` / `2.52 s` | `135.52 ms` |
-| **`3.15.2` #1** | `18.90 ms` | `164.24` -> `689.40 ms` | `48.21` -> `73.45` -> `104.99` -> `395.33 ms` | `11.39` / `34.78` / `60.73 ms` | `10.66` / `33.63` / `59.47 ms` | `13.03` / `33.71` / `73.63 ms` | **`15.58/s`** (`64.17 ms` / `1.284 s`) | `18.90` -> `20.62` (`21.65` MB, `12.95` priv) | `255 ms` / `2.02 s` | `137.27 ms` |
-| **`3.15.2` #2** | `17.48 ms` | `164.16` -> `716.25 ms` | `48.92` -> `73.28` -> `110.95` -> `397.23 ms` | `10.18` / `35.58` / `60.96 ms` | `10.57` / `34.82` / `60.96 ms` | `12.82` / `34.35` / `67.43 ms` | **`15.43/s`** (`64.81 ms` / `1.296 s`) | `18.96` -> `20.66` (`22.23` MB, `13.03` priv) | `389 ms` / `2.43 s` | `135.88 ms` |
+| **`3.10.11`** | `14.93 ms` | `166.44` -> `693.51 ms` | `69.65` -> `95.98` -> `115.35` -> `278.48 ms` | `9.77` / `34.35` / `45.05 ms` | `10.84` / `34.42` / `45.10 ms` | `13.24` / `34.99` / `53.57 ms` | **`11.05/s`** (`90.49 ms` / `1.810 s`) | `15.06` -> `16.74` (`23.34` MB, `9.98` priv) | `92 ms` / `2.02 s` | `160.01 ms` |
+| **`3.11.9`** | `16.93 ms` | `138.21` -> `672.26 ms` | `40.24` -> `68.11` -> `92.21` -> `221.78 ms` | `10.20` / `34.14` / `44.53 ms` | `11.07` / `36.39` / `44.46 ms` | `17.11` / `48.63` / `52.37 ms` | **`16.31/s`** (`61.29 ms` / `1.226 s`) | `15.14` -> `17.01` (`23.16` MB, `11.50` priv) | `65 ms` / `2.02 s` | `129.12 ms` |
+| **`3.12.10` #1** | `15.15 ms` | `161.46` -> `730.01 ms` | `41.95` -> `69.96` -> `93.72` -> `264.84 ms` | `9.93` / `34.29` / `44.43 ms` | `10.99` / `34.01` / `49.47 ms` | `12.95` / `34.73` / `49.26 ms` | **`16.21/s`** (`61.66 ms` / `1.233 s`) | `16.48` -> `17.99` (`22.53` MB, `12.25` priv) | `63 ms` / `2.02 s` | `126.20 ms` |
+| **`3.12.10` #2** | `16.79 ms` | `159.42` -> `706.03 ms` | `42.36` -> `69.97` -> `89.90` -> `265.29 ms` | `9.97` / `34.13` / `44.41 ms` | `11.04` / `34.27` / `45.03 ms` | `13.03` / `34.73` / `50.21 ms` | **`16.04/s`** (`62.33 ms` / `1.247 s`) | `15.75` -> `17.54` (`23.40` MB, `11.63` priv) | `64 ms` / `2.02 s` | `130.20 ms` |
+| **`3.14.10`** | `18.27 ms` | `175.92` -> `702.16 ms` | `48.20` -> `74.26` -> `93.38` -> `239.39 ms` | `10.49` / `33.95` / `45.03 ms` | `10.72` / `34.09` / `44.83 ms` | `13.04` / `34.53` / `49.39 ms` | **`15.38/s`** (`65.01 ms` / `1.300 s`) | `17.55` -> `18.98` (`24.57` MB, `11.50` priv) | `278 ms` / `2.02 s` | `129.12 ms` |
+| **`3.15.2` #1** | `18.92 ms` | `165.97` -> `694.24 ms` | `46.82` -> `74.23` -> `94.75` -> `225.04 ms` | `10.84` / `34.00` / `43.86 ms` | `10.71` / `34.01` / `50.41 ms` | `13.03` / `34.42` / `47.28 ms` | **`15.32/s`** (`65.27 ms` / `1.306 s`) | `17.73` -> `19.38` (`25.40` MB, `11.92` priv) | `256 ms` / `2.01 s` | `137.21 ms` |
+| **`3.15.2` #2** | `24.21 ms` | `164.93` -> `756.61 ms` | `46.84` -> `74.69` -> `95.28` -> `236.94 ms` | `9.85` / `33.96` / `44.57 ms` | `10.98` / `34.42` / `44.49 ms` | `13.05` / `35.22` / `49.57 ms` | **`15.17/s`** (`65.93 ms` / `1.319 s`) | `18.38` -> `20.05` (`25.53` MB, `12.71` priv) | `440 ms` / `2.02 s` | `148.27 ms` |
 
 ### D. Native Binary & Python Escape Containment Verification (All 8 Environments)
 
 - **`venv`**: Verified shared, `isolate_session=True`, and CLI runs with matching `sys.prefix`; `max_processes=1` returns `rc=101`.
 - **Spyware/Exfiltration & Native `.exe`**: Blocked host secrets, redirected `%USERPROFILE%`, blocked real profile listing/canary reads/outside writes, blocked `curl.exe` & Python loopback (`0` connections, `0` bytes vs `172` bytes raw), and trapped `reg.exe` writes inside virtual `HKCU`.
-- **5 Adversarial MCP Attacks**: Stopped secret/socket exfiltration (`0` bytes), aborted `1.2 GB` memory bomb under `256 MB` (`67 ms` Win11; `62–389 ms` Win10), capped 10-child fork bomb at `spawned=1`, killed CPU loop (`2.01–2.52 s`, `rc=124`), and refused `..\` path traversal pre-launch.
+- **5 Adversarial MCP Attacks**: Stopped secret/socket exfiltration (`0` bytes), aborted `1.2 GB` memory bomb under `256 MB` (`66 ms` Win11; `63–440 ms` Win10), capped 10-child fork bomb at `spawned=1`, killed CPU loop (`2.01–2.02 s`, `rc=124`), and refused `..\` path traversal pre-launch.

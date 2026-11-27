@@ -2,7 +2,7 @@
 
 [النسخة الإنجليزية](USAGE.md) | [العربية](USAGE.ar.md) · [الرئيسية](README.ar.md) · [دليل الدمج والـ MCP](INTEGRATION_HOOKS_WIN.ar.md) · [المعمارية التقنية](WIN_SANDBOX.ar.md) · [السياسة الأمنية](SECURITY.ar.md)
 
-# دليل الاستخدام للمبتدئين والمطورين `Win-wrap` (`wwrap`) — الإصدار `v0.1.0`
+# دليل الاستخدام للمبتدئين والمطورين `Win-wrap` (`wwrap`) — الإصدار `v0.1.1`
 
 ### شرح عملي خطوة بخطوة للمستخدم الجديد: التحقق من جهاز ويندوز، والتثبيت أو تحميل `wwrap.exe` بدون بايثون، واستخدام خيارات الطرفية ومكتبة بايثون و `--mcp`، وحل المشكلات الشائعة.
 
@@ -46,7 +46,7 @@ python -B tests/test_win_sandbox.py
 </div>
 
 - يكتشف **[RUN_ME.bat](RUN_ME.bat)** جميع نسخ بايثون `3.10–3.15` المثبتة على ويندوز (حتى بدون `PATH`) ويكتب تقارير منقّحة مؤقتة (`win_sandbox_report_py<XY>.txt` / `win_sandbox_field_report_py<XY>.txt`)؛ مرّر `--no-pause` في CI والسكربتات.
-- النتيجة المتوقعة هي **`Result: PASS=188  FAIL=0  SKIP=0`** من `tests/test_win_sandbox.py` (و**`PASS=17  FAIL=0  SKIP=0`** من `run_win_sandbox_field_test.py`).
+- النتيجة المتوقعة هي **`Result: PASS=196  FAIL=0  SKIP=0`** من `tests/test_win_sandbox.py` (و**`PASS=17  FAIL=0  SKIP=0`** من `run_win_sandbox_field_test.py`).
 - على لينكس أو ماك، يطبع `tests/test_win_sandbox.py` و `run_win_sandbox_check.py` رسالة `SKIP` ويخرجان نظيفا برمز `0`.
 
 ---
@@ -136,7 +136,7 @@ wwrap.exe --ro-bind C:\MyApp\bin\py_embed --bind C:\MyApp\job_scratch --cwd C:\M
 
 ```python
 from win_wrap import (
-    __version__,            # "0.1.0"
+    __version__,            # "0.1.1"
     run_process_windows,    # تشغيل أي برنامج أو أمر على ويندوز
     run_python_windows,     # تشغيل كود بايثون عبر الإدخال القياسي
     run_python_core,        # محول لمنسقات الكود المبنية على core.run_python
@@ -222,7 +222,7 @@ stdout, stderr, rc = run_python_windows(
 | `--isolate-session` | `isolate_session=True` | حاوية مؤقتة لمرة واحدة (آمنة تحت التزامن عبر إزالة التكرار الأبوي وقفل DACL الموحّد) |
 | `--mcp` | خادم stdio MCP | توفير `run_sandboxed_python` و `run_sandboxed_process` و `get_sandbox_policy` عبر JSON-RPC 2.0 |
 | `--cleanup` | `cleanup_sandbox()` | تنظيف المجلدات والهويات المؤقتة المتبقية |
-| `-V`, `--version` | — | طباعة `win-wrap 0.1.0` والخروج برمز `0` |
+| `-V`, `--version` | — | طباعة `win-wrap 0.1.1` والخروج برمز `0` |
 | `-h`, `--help` | — | عرض تعليمات الاستخدام والخروج برمز `0` |
 
 يعيد تمرير خيارات غير صالحة أو `--python` بدون `--mcp` أو غياب الفاصل `--` رمز الخروج `2`. ويدعم CLI تلقائيا تمرير `stdin` عبر الأنابيب وإعادة التوجيه (حتى `MAX_CAPTURE_BYTES` مثل `echo print(1) | wwrap -- python -` دون أي تعليق مع `DEVNULL` أو الأنابيب المفتوحة الفارغة)، كما يضبط مخرجات `stdout`/`stderr` الموجّهة للأنابيب على UTF-8 تلقائيا حتى عند غياب `PYTHONUTF8`/`PYTHONIOENCODING`. وتتوفر ضابطتا بيئة اختياريتان عند الحاجة: `WIN_WRAP_MIRROR_SITE_PACKAGES=1` (لتضمين `Lib\site-packages` العالمية داخل `py_mirror`) و `WIN_WRAP_DISABLE_SESSION_POOL=1` (لتعطيل التجهيز المسبق لهويات `isolate_session=True`).

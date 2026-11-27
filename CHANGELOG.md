@@ -6,6 +6,27 @@
 
 ---
 
+## `[0.1.1]` - 2026-11-27
+
+Security hardening & CI maintenance release for **`Win-wrap`** (`wwrap`), zero external dependencies.
+
+### Security & Fixes
+
+- **Strict MCP `command[0]` & PE (`MZ`) allowlist (`run_sandboxed_process`)**: validates `command[0]` before any ACL grant, requiring a valid Windows PE header (`b"MZ"`), rejecting executables inside writable roots (`rw_roots` / `write_dirs` / `cwd`) unless explicitly allowed read-only by the operator (`--ro-bind`), and restricting `command[0]` plus all derived `_exe_roots()` strictly to trusted Windows system directories (`SystemRoot\System32`, `SystemRoot\SysWOW64`, direct `SystemRoot`), operator `--ro-bind` roots, or operator-trusted Python roots (`--python` / host Python).
+- **Forged `pyvenv.cfg` defense-in-depth**: `_python_roots()` rejects symlink/junction `pyvenv.cfg` and `home` paths, validates raw paths (`\??\`, `ADS`, `C:foo`), requires `home` to contain a valid Python PE binary (`b"MZ"`), and enforces `_allowed_exe_roots` in MCP mode so a crafted `pyvenv.cfg` pointing `home` to a sensitive `%USERPROFILE%` folder is rejected (`rc=125` / `Invalid arguments`) before any NTFS ACL mutation.
+- **Shared-mode ACL rollback on launch failure**: `_AclManager` records newly modified ACEs (`newly_granted`) and rolls them back immediately (`rollback_newly_granted()`) whenever launch fails (`CreateProcessW` or setup error), preventing orphaned host ACEs even when `isolate_session=False`.
+- **Fail-closed protected roots (`GetWindowsDirectoryW`)**: `_cached_env_dirs()` recovers `SystemRoot` via Win32 `GetWindowsDirectoryW` (39 bound Win32 functions) when `SystemRoot`/`windir` are absent from the environment, and raises `SandboxError` (fail-closed) whenever `USERPROFILE` or `SystemRoot` cannot be determined.
+- **Security regression tests & GitHub Actions CI**: added 8 unit and live MCP exploitation regression checks (**`196/196`** total in [run_win_sandbox_check.py](run_win_sandbox_check.py)), relaxed shared-runner cloud CI latency ceilings (`7a`/`7b`) while preserving strict local caps (`< 100ms` / `< 500ms`), and upgraded GitHub Actions to `actions/checkout@v6`, `actions/setup-python@v6`, and `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true`.
+
+### Verified `0.1.1` Cross-OS Matrix (Non-Admin User Accounts)
+
+| Verified Environment | Verified Score | Key Telemetry |
+| :--- | :--- | :--- |
+| **Windows 11 (`x64`, `Python 3.13.15`, `%LOCALAPPDATA%`)** | **`196/196`** + **`17/17`** (`14.0s`) | MCP burst **`25.72 calls/s`** (`0.778s`, `12.24 MB` private); `4` parallel workers `96.32 ms`; `cmd.exe` shared `25.64 ms` / iso `37.53 ms` |
+| **Windows 10 (`x64`, 7 installs across 5 versions: `3.10.11`, `3.11.9`, `3.12.10` ×2, `3.14.10`, `3.15.2` ×2)** | **`196/196`** (`33–35s`) + **`17/17`** (`17.5–19.3s`) | All 14 reports (`7` check + `7` field) `0` failures across custom `C:\` & `pymanager`; `7a` `+25.9–27.9 ms`, `7b cmd` `+37.6–40.5 ms`, `7b Py` `+43.8–50.1 ms` warm; MCP **`11.05–16.31 calls/s`** (`9.98–12.71 MB` private); CLI `221.78–278.48 ms` |
+
+---
+
 ## `[0.1.0]` - 2026-11-23
 
 First public Beta release of **`Win-wrap`** (`wwrap`) with backward-compatible `win_sandbox` APIs.

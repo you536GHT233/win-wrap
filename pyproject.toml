@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "win-wrap"
-version = "0.1.0"
+version = "0.1.1"
 authors = [{name = "Youssef Osama"}]
 description = "Native, zero-dependency Windows process sandbox inspired by Linux bubblewrap (bwrap)."
 readme = "README.md"
