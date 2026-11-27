@@ -455,14 +455,19 @@ def part_a_flow():
           len(handles) == 3 and all(i["CreateProcessW"] < api.index("CloseHandle", h) < wait_at for h in handles), (handles, [api.index("CloseHandle", h) for h in handles], wait_at))
     check("AssignProcessToJobObject and ResumeThread both executed", i["AssignProcessToJobObject"] < 10 ** 9 and i["ResumeThread"] < 10 ** 9)
     envtxt = c["env"]
+    tmp_real = os.path.realpath(tmp)
+    lib_real = os.path.realpath(str(HERE.parent / "lib"))
+    exe_dir_real = os.path.realpath(os.path.dirname(os.path.abspath(sys.executable)))
     check("Child environment is sanitized: no host secrets, TEMP/HOME/cwd=scratch, UTF-8, no scientific-only vars",
-          "WINSBX_TEST_SECRET" not in envtxt and f"TEMP={tmp}" in envtxt and f"HOME={tmp}" in envtxt
+          "WINSBX_TEST_SECRET" not in envtxt and f"TEMP={tmp_real}" in envtxt and f"HOME={tmp_real}" in envtxt
           and "PYTHONUTF8=1" in envtxt and "MPLBACKEND=" not in envtxt and "OPENBLAS_NUM_THREADS=" not in envtxt
-          and c["cwd"] == tmp and envtxt.endswith("\x00\x00"))
+          and os.path.normcase(os.path.realpath(c["cwd"])) == os.path.normcase(tmp_real) and envtxt.endswith("\x00\x00"))
     check("Stdin receives code with path_map applied", api.written == b"print('hi') # C:/proj/out/x", api.written)
     check("ACL grants write only to cwd/write_dirs and read only to interpreter/read_dirs",
-          sorted(m for m, _p in acl.calls if m == "w") == ["w", "w"] and any(m == "r" and p == str(HERE.parent / "lib") for m, p in acl.calls)
-          and any(m == "r" and os.path.dirname(os.path.abspath(sys.executable)) in p for m, p in acl.calls) and ("w", tmp) in acl.calls, acl.calls)
+          sorted(m for m, _p in acl.calls if m == "w") == ["w", "w"]
+          and any(m == "r" and os.path.normcase(os.path.realpath(p)) == os.path.normcase(lib_real) for m, p in acl.calls)
+          and any(m == "r" and os.path.normcase(exe_dir_real) in os.path.normcase(os.path.realpath(p)) for m, p in acl.calls)
+          and any(m == "w" and os.path.normcase(os.path.realpath(p)) == os.path.normcase(tmp_real) for m, p in acl.calls), acl.calls)
     check("Zero handle leaks and zero double-closes", api.open == set() and not api.double_close, (api.open, api.double_close))
 
     section("A-8) Fail-Closed Behavior: No Unconfined Process and Zero Leaks on Any Failure")
@@ -558,8 +563,13 @@ def part_a_flow():
         W.os.path.isfile = orig_py
         W._API, W._PROFILE, W._AclManager, W._IS_WINDOWS = saved
     check("Success format matches core.run_python (stdout:/exit code:)", txt == "stdout:\nresult\n\nexit code: 0", repr(txt))
+    out_real = os.path.realpath(str(td / "out"))
+    temp_real = os.path.realpath(tempfile.gettempdir())
     check("Adapter maps /agent/out, sets scientific stack env defaults, and grants read to libs and write only to out/",
-          str(td / "out").replace("\\", "/").encode() in wrote and ("w", str(td / "out")) in acl.calls and all(m == "r" or p in (str(td / "out"),) or p.startswith(tempfile.gettempdir()) for m, p in acl.calls)
+          str(td / "out").replace("\\", "/").encode() in wrote
+          and any(m == "w" and os.path.normcase(os.path.realpath(p)) == os.path.normcase(out_real) for m, p in acl.calls)
+          and all(m == "r" or os.path.normcase(os.path.realpath(p)) == os.path.normcase(out_real)
+                  or os.path.normcase(os.path.realpath(p)).startswith(os.path.normcase(temp_real)) for m, p in acl.calls)
           and "MPLBACKEND=Agg" in fake.create["env"] and "OPENBLAS_NUM_THREADS=1" in fake.create["env"] and "OMP_NUM_THREADS=1" in fake.create["env"]
           and not any(x in p for _m, p in acl.calls for x in ("library", "memory_data", "work")), acl.calls)
     check("Timeout string format: 'Timed out after Ns ...'", t_txt.startswith("Timed out after 3s"), t_txt)
@@ -670,9 +680,12 @@ def part_a_flow():
     non_py_bin = os.path.join(non_py_dir, "custom_tool.exe")
     Path(non_py_bin).write_bytes(b"MZ")
     acl_non_py = FakeAcl()
+    non_py_dir_real = os.path.realpath(non_py_dir)
+    non_py_bin_real = os.path.realpath(non_py_bin)
     W.run_process_windows([non_py_bin, "--arg"], cwd=tmp_proc, _api=FakeApi(stdout=b"ok\n"), _profile=FakeProfile(), _acl=acl_non_py)
     check("run_process_windows for non-Python binary grants ACL only on the executable file, not its parent dir",
-          ("r", non_py_bin) in acl_non_py.calls and ("r", non_py_dir) not in acl_non_py.calls,
+          any(m == "r" and os.path.normcase(os.path.realpath(p)) == os.path.normcase(non_py_bin_real) for m, p in acl_non_py.calls)
+          and not any(m == "r" and os.path.normcase(os.path.realpath(p)) == os.path.normcase(non_py_dir_real) for m, p in acl_non_py.calls),
           acl_non_py.calls)
 
     class DenyAcl(W._AclManager):
@@ -948,7 +961,8 @@ def part_a_flow():
     Path(ver_py).write_bytes(b"MZ")
     check("_exe_roots accepts versioned interpreter names (python3.13.exe) while keeping my_python_tool.exe single-file",
           W._is_python_interpreter_name("python3.13.exe") and not W._is_python_interpreter_name("my_python_tool.exe")
-          and W._exe_roots(ver_py) == [tmp_proc])
+          and [os.path.normcase(os.path.realpath(p)) for p in W._exe_roots(ver_py)] == [os.path.normcase(os.path.realpath(tmp_proc))],
+          (W._exe_roots(ver_py), tmp_proc))
     (_o_dll, err_dll, rc_dll) = W.run_process_windows(
         [non_py_bin], cwd=tmp_proc, _api=FakeApi(exit_code=W.STATUS_DLL_NOT_FOUND), _profile=FakeProfile(), _acl=FakeAcl()
     )
@@ -1009,14 +1023,16 @@ def part_a_flow():
     anc_parent = os.path.join(tmp_proc, "anc_parent")
     anc_child = os.path.join(anc_parent, "child_sub")
     os.makedirs(anc_child, exist_ok=True)
+    anc_parent_real = os.path.realpath(anc_parent)
+    anc_child_real = os.path.realpath(anc_child)
     acl_dedup = FakeAcl()
     (_do, _de, drc) = W.run_process_windows(
         [sys.executable, "-c", "pass"], cwd=anc_parent, read_dirs=[anc_child], write_dirs=[anc_child],
         _api=FakeApi(stdout=b"ok\n"), _profile=FakeProfile(), _acl=acl_dedup,
     )
     check("Ancestor deduplication drops child read/write ACL grants already covered by a parent writable directory",
-          drc == 0 and ("w", anc_parent) in acl_dedup.calls
-          and not any(os.path.normcase(p) == os.path.normcase(anc_child) for _, p in acl_dedup.calls),
+          drc == 0 and any(m == "w" and os.path.normcase(os.path.realpath(p)) == os.path.normcase(anc_parent_real) for m, p in acl_dedup.calls)
+          and not any(os.path.normcase(os.path.realpath(p)) == os.path.normcase(anc_child_real) for _, p in acl_dedup.calls),
           acl_dedup.calls)
 
     missing_cwd = os.path.join(tmp_proc, "does_not_exist_cwd_xyz")
