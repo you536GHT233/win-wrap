@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Private Security Vulnerability Report
+    url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
+    about: Do not disclose AppContainer/Job/ACL bypasses publicly. Follow SECURITY.md and report privately via the repository Security Advisories tab.

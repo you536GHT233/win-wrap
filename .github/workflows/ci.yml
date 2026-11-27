@@ -1,0 +1,33 @@
+name: Win-wrap CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  full-windows:
+    name: Full Kernel Confinement Suite (Windows)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "${{ matrix.python-version }}"
+          allow-prereleases: true
+      - name: Run full Win-wrap verification suite
+        run: python -B run_win_sandbox_check.py
+      - name: Verify editable package install and entry points
+        run: |
+          python -m pip install --no-deps -e .
+          wwrap --version
+          win-wrap --version
+          win-sandbox --version
+          python -B -m win_wrap --version
+          python -B -m win_sandbox --version

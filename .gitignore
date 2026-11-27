@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+*.egg-info/
+.eggs/
+.winsbx_*
+win_sandbox_report*.txt
+win_sandbox_field_report*.txt
+.venv/
+venv/
