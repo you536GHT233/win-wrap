@@ -2,7 +2,7 @@
 
 [النسخة الإنجليزية](USAGE.md) | [العربية](USAGE.ar.md) · [الرئيسية](README.ar.md) · [دليل الدمج والـ MCP](INTEGRATION_HOOKS_WIN.ar.md) · [المعمارية التقنية](WIN_SANDBOX.ar.md) · [السياسة الأمنية](SECURITY.ar.md)
 
-# دليل الاستخدام للمبتدئين والمطورين `Win-wrap` (`wwrap`) — الإصدار `v0.1.1`
+# دليل الاستخدام للمبتدئين والمطورين `Win-wrap` (`wwrap`) — الإصدار `v0.1.2`
 
 ### شرح عملي خطوة بخطوة للمستخدم الجديد: التحقق من جهاز ويندوز، والتثبيت أو تحميل `wwrap.exe` بدون بايثون، واستخدام خيارات الطرفية ومكتبة بايثون و `--mcp`، وحل المشكلات الشائعة.
 
@@ -46,7 +46,7 @@ python -B tests/test_win_sandbox.py
 </div>
 
 - يكتشف **[RUN_ME.bat](RUN_ME.bat)** جميع نسخ بايثون `3.10–3.15` المثبتة على ويندوز (حتى بدون `PATH`) ويكتب تقارير منقّحة مؤقتة (`win_sandbox_report_py<XY>.txt` / `win_sandbox_field_report_py<XY>.txt`)؛ مرّر `--no-pause` في CI والسكربتات.
-- النتيجة المتوقعة هي **`Result: PASS=196  FAIL=0  SKIP=0`** من `tests/test_win_sandbox.py` (و**`PASS=17  FAIL=0  SKIP=0`** من `run_win_sandbox_field_test.py`).
+- النتيجة المتوقعة هي **`Result: PASS=202  FAIL=0  SKIP=0`** من ملف الاختبارات **[tests/test_win_sandbox.py](tests/test_win_sandbox.py)** (الذي ينفّذه أيضا المشغّل التشخيصي **[run_win_sandbox_check.py](run_win_sandbox_check.py)**) و**`PASS=17  FAIL=0  SKIP=0`** من **[run_win_sandbox_field_test.py](run_win_sandbox_field_test.py)**.
 - على لينكس أو ماك، يطبع `tests/test_win_sandbox.py` و `run_win_sandbox_check.py` رسالة `SKIP` ويخرجان نظيفا برمز `0`.
 
 ---
@@ -98,7 +98,7 @@ pyinstaller --onedir --clean --name wwrap lib/win_sandbox.py
 > [!TIP]
 > **نصيحة أداء (`--onedir` مقابل `--onefile` والوضع المستمر)**: يُفضَّل `--onedir` (أو Nuitka `--standalone`) على خيار `--onefile`، لأن `--onefile` يفك ضغط بيئة بايثون داخل `%TEMP%` في كل تشغيل ويضيف تأخيرا واضحا (استخدم `--onefile` فقط إذا كانت أولوية الملف الوحيد تفوق سرعة الإقلاع). وللاستدعاءات المتكررة بكثافة، أبقِ مضيف بايثون أو خادم **`wwrap.exe --mcp`** عاملا باستمرار بدلا من إطلاق عملية CLI جديدة لكل أمر.
 
-1. ضع مجلد `dist\wwrap\` (`wwrap.exe` وملفاته المرافقة — `17.17 MiB` و `53` ملفا على بايثون `3.13`، وزمن دافئ `~140 ms` من مضيف `.NET 10` بلا بايثون) داخل تطبيقك المكتوب بـ **C# أو Rust أو Go أو C++ أو Node.js أو Electron**؛ ولن يحتاج عملاؤك إلى **تثبيت بايثون نهائيا** لعزل البرامج التنفيذية أو خادم `--mcp` (`run_sandboxed_process` و `get_sandbox_policy`).
+1. ضع مجلد `dist\wwrap\` (`wwrap.exe` وملفاته المرافقة؛ راجع [WIN_SANDBOX.ar.md §8](WIN_SANDBOX.ar.md#8-النتائج-المخبرية-بعد-التسريع-على-ويندوز-10-و-11) لقياسات الحجم وسرعة الإقلاع الدافئ) داخل تطبيقك المكتوب بـ **C# أو Rust أو Go أو C++ أو Node.js أو Electron**؛ ولن يحتاج عملاؤك إلى **تثبيت بايثون نهائيا** لعزل البرامج التنفيذية أو خادم `--mcp` (`run_sandboxed_process` و `get_sandbox_policy`). وتُرفق الإصدارات الجاهزة على GitHub Releases بملف `SHA256SUMS.txt` وشهادة إثبات مصدر البناء.
 2. *(اختياري لتشغيل سكربتات `.py` أو `run_sandboxed_python` دون بايثون)*: فك ضغط حزمة **Windows Embeddable Python** الرسمية (`python-3.x-embed-amd64.zip`) بجانب `wwrap.exe` (مثلا `bin\py_embed\`) ومرّرها إما عبر CLI أو عبر `--python` في وضع `--mcp`:
 
 <div dir="ltr">
@@ -136,7 +136,7 @@ wwrap.exe --ro-bind C:\MyApp\bin\py_embed --bind C:\MyApp\job_scratch --cwd C:\M
 
 ```python
 from win_wrap import (
-    __version__,            # "0.1.1"
+    __version__,            # "0.1.2"
     run_process_windows,    # تشغيل أي برنامج أو أمر على ويندوز
     run_python_windows,     # تشغيل كود بايثون عبر الإدخال القياسي
     run_python_core,        # محول لمنسقات الكود المبنية على core.run_python
@@ -170,6 +170,7 @@ stdout, stderr, rc = run_process_windows(
     write_dirs=(),          # مجلدات قراءة وكتابة إضافية
     env=None,               # متغيرات بيئة إضافية فوق البيئة المعقمة
     stdin_data=None,        # نص أو بايتات للإدخال القياسي
+    # معاملات بالاسم فقط (keyword-only بعد *):
     profile_name=None,      # اسم ملف تعريف حاوية مخصص
     isolate_session=False,  # هوية حاوية مؤقتة تُحذف فور الخروج
 )
@@ -182,11 +183,13 @@ stdout, stderr, rc = run_process_windows(
 <div dir="ltr">
 
 ```python
+# المعاملات التي تلي memory_limit_mb هي keyword-only (*) في التوقيع الفعلي ويجب تمريرها بالاسم.
 stdout, stderr, rc = run_python_windows(
     code,                   # نص كود بايثون المرسل عبر stdin
     timeout=30,
     cwd=None,
     memory_limit_mb=512,
+    # معاملات بالاسم فقط (keyword-only بعد *):
     python_exe=None,        # مسار مفسّر بايثون مخصص أو venv (تُرفض نسخة متجر ويندوز)
     max_processes=2,
     read_dirs=(),
@@ -222,7 +225,7 @@ stdout, stderr, rc = run_python_windows(
 | `--isolate-session` | `isolate_session=True` | حاوية مؤقتة لمرة واحدة (آمنة تحت التزامن عبر إزالة التكرار الأبوي وقفل DACL الموحّد) |
 | `--mcp` | خادم stdio MCP | توفير `run_sandboxed_python` و `run_sandboxed_process` و `get_sandbox_policy` عبر JSON-RPC 2.0 |
 | `--cleanup` | `cleanup_sandbox()` | تنظيف المجلدات والهويات المؤقتة المتبقية |
-| `-V`, `--version` | — | طباعة `win-wrap 0.1.1` والخروج برمز `0` |
+| `-V`, `--version` | — | طباعة `win-wrap 0.1.2` والخروج برمز `0` |
 | `-h`, `--help` | — | عرض تعليمات الاستخدام والخروج برمز `0` |
 
 يعيد تمرير خيارات غير صالحة أو `--python` بدون `--mcp` أو غياب الفاصل `--` رمز الخروج `2`. ويدعم CLI تلقائيا تمرير `stdin` عبر الأنابيب وإعادة التوجيه (حتى `MAX_CAPTURE_BYTES` مثل `echo print(1) | wwrap -- python -` دون أي تعليق مع `DEVNULL` أو الأنابيب المفتوحة الفارغة)، كما يضبط مخرجات `stdout`/`stderr` الموجّهة للأنابيب على UTF-8 تلقائيا حتى عند غياب `PYTHONUTF8`/`PYTHONIOENCODING`. وتتوفر ضابطتا بيئة اختياريتان عند الحاجة: `WIN_WRAP_MIRROR_SITE_PACKAGES=1` (لتضمين `Lib\site-packages` العالمية داخل `py_mirror`) و `WIN_WRAP_DISABLE_SESSION_POOL=1` (لتعطيل التجهيز المسبق لهويات `isolate_session=True`).

@@ -1,6 +1,6 @@
 [English](WIN_SANDBOX.md) | [Arabic version](WIN_SANDBOX.ar.md) · [Home](README.md) · [Beginner & API Manual](USAGE.md) · [MCP & Multi-Language Hooks](INTEGRATION_HOOKS_WIN.md) · [Security Policy](SECURITY.md)
 
-# Deep Technical Architecture & Reference `Win-wrap` (`wwrap`) — `v0.1.1`
+# Deep Technical Architecture & Reference `Win-wrap` (`wwrap`) — `v0.1.2`
 
 ### Detailed engineering specification of the four Windows kernel defense layers, non-admin `py_mirror` staging, Win32 API execution sequence, and full empirical Windows 10 & 11 benchmark tables.
 
@@ -30,7 +30,7 @@ General public reference estimates for Linux `bubblewrap` (`bwrap`) cite roughly
 | **Root / Admin Required** | No (unprivileged `userns` or `setuid`) | **No (standard non-admin user)** | Usually (service / Hyper-V / WSL2) |
 | **Daemon Required** | None (direct syscalls) | **None (direct Win32 `ctypes` calls)** | Persistent daemon + guest VM |
 | **Isolation Mechanism** | Mount/User/PID/Net Namespaces + `seccomp-bpf` + `NO_NEW_PRIVS` | **Zero-capability AppContainer + NTFS DACLs + Job Objects (`UI_RESTRICT_ALL`) + UIPI + Virtual Registry** | Full hypervisor / Linux guest VM |
-| **Dependencies & Size** | `~100–200 KB` C binary (`libc`, `CONFIG_USER_NS`) | **Python stdlib only (zero runtime packages; 38 Win32 API calls)** | Daemon + gigabyte disk images |
+| **Dependencies & Size** | `~100–200 KB` C binary (`libc`, `CONFIG_USER_NS`) | **Python stdlib only (zero runtime packages; 39 Win32 API calls)** | Daemon + gigabyte disk images |
 | **Warm Startup Latency** | `< 20–50 ms` (general estimate) | **`+11.1 ms` to `+13.2 ms` shared on Win11 (`24–51 ms` total; `34–43 ms` `isolate_session` native); `+23–27 ms` on Win10** | Seconds to tens of seconds |
 | **Runtime Memory Overhead** | Minimal supervisor RSS | **Zero daemon RSS (`11.14–11.25 MB` private RAM / `17.46–19.68 MB` WS, peak `21.80 MB` for Win11 MCP)** | Hundreds of MB to GB |
 | **Filesystem Exposure** | Empty `tmpfs` + `--ro-bind` / `--bind` | **Host namespace with denied `%USERPROFILE%`/roots + `--ro-bind` (`0x001200A9`) / `--bind` (`0x001301FF`) + `py_mirror` + 8.3/symlink guards** | Virtualized image / volume mounts |
@@ -124,8 +124,27 @@ Across all tested **Windows 10 x64** (`3.10.11`–`3.15.2`) and **Windows 11 x64
 
 ## 5. Known Operational Boundaries and Compatibility Disclaimer
 
-- **Tested Platforms & Disclaimer**: Verified under non-admin accounts on **Windows 11 (`x64`, `Python 3.13.15`: `PASS=196 FAIL=0` + `PASS=17 FAIL=0`, `14.0s`)** and **Windows 10 (`x64`, 7 Python installs across 5 versions `3.10.11–3.15.2`: `PASS=196 FAIL=0` + `PASS=17 FAIL=0`, `17.5–19.3s`)** covering `%LOCALAPPDATA%`, custom `C:\`, `venv` (`max_processes >= 2`), Node.js v24 as an external `--mcp` host, and standalone PyInstaller `--onedir` `wwrap.exe` (`17.17 MiB`, `~140 ms` warm from a Python-less `.NET 10` host). Provided "AS IS" under the [MIT License](LICENSE); always run `python -B run_win_sandbox_check.py` and `python -B run_win_sandbox_field_test.py` (or [RUN_ME.bat](RUN_ME.bat)) on target machines before production deployment.
-- **Kernel Boundaries & Win32 Error Codes**: Shares the host kernel and system directories readable by `ALL APPLICATION PACKAGES` (`S-1-15-2-1` such as `C:\Windows\System32` and `C:\Program Files`, not Linux namespaces or hypervisor VMs); cannot nest inside an already-confined AppContainer (`error 87`); rejects `\??\`, `\\.\`, `\\?\UNC\`, `\\?\Volume`, drive-relative `C:foo`, NTFS ADS (`:stream`), NUL bytes, and explicit nonexistent `--cwd` pre-launch with `EXIT_SANDBOX` (`125`); long paths (`> 260` chars) work in `--bind`/`--ro-bind` when `LongPathsEnabled=1` and fail closed with `rc=125` (`Win32 error 267`) in `--cwd` due to Windows' `CreateProcessW` `lpCurrentDirectory` limit; non-Python `.exe` targets grant `READ_MASK` (`0x001200A9`) strictly on `[exe]` unless `--ro-bind` / `read_dirs` covers sibling DLLs (missing sibling DLL fails with `0xC0000135` or `0xC0000142` and suggests `--ro-bind`, whereas `0xC0000142` on an already-bound directory identifies `USER32.dll`/`SHELL32.dll`/`WinSta0` AppContainer incompatibility); GUI/`user32.dll`/profile/WMI-dependent tools (including `node.exe` as a guest—Node.js is supported as an **external host** calling `wwrap`/`--mcp`—interactive `powershell.exe`, `pwsh.exe`, `certutil.exe`, `robocopy.exe`, `where.exe`, and WMI `platform.*` queries) are unsupported and may fail init (`0xC0000142` / `0x8007045A` / `0xC06D007E`) under AppContainer / `JOB_OBJECT_UILIMIT_ALL` (`0xFF`)—especially on Windows 10—even if minimal non-interactive calls like `powershell.exe -NoProfile` or `platform.system()` succeed on newer Windows 11 / Python 3.13+ builds, whereas console binaries and `os.name` / `sys.platform` work reliably across versions. In shared mode (`win_sandbox.v1`), `--ro-bind` grants inheritable `(OI)(CI)(RX)` ACEs that stay cached until `--cleanup` (and if `--cleanup` deletes `win_sandbox.v1` externally, the engine rebuilds the shared profile once automatically on `Win32 error 2`); launch `--mcp` with `--isolate-session` for strict per-call ACL revocation backed by the pre-warmed ephemeral pool, ancestor deduplication, and `_AclPathLock` (and pass `--python <path>` when running frozen `wwrap.exe --mcp` to enable `run_sandboxed_python`).
+### Compatibility & Disclaimer
+
+- **Tested Platforms**: Empirically verified under non-admin accounts on **Windows 11 (`x64`, `Python 3.13.15`)** and **Windows 10 (`x64`, 7 Python installs across 5 versions `3.10.11–3.15.2`)**, covering `%LOCALAPPDATA%`, custom `C:\`, `venv` (`max_processes >= 2`), Node.js v24 as an external `--mcp` host, and standalone PyInstaller `--onedir` `wwrap.exe` (see **[§8](#8-post-optimization-empirical-results-windows-11-and-windows-10)** for the complete benchmark tables).
+- **Disclaimer**: Provided "AS IS" under the [MIT License](LICENSE); run `python -B run_win_sandbox_check.py` (which executes the `202` checks in [tests/test_win_sandbox.py](tests/test_win_sandbox.py)) and `python -B run_win_sandbox_field_test.py` (`17` scenarios), or [RUN_ME.bat](RUN_ME.bat), on target machines before production deployment.
+
+### What Is Protected
+
+- **Pre-Launch Fail-Closed Path & Binary Guards**: Rejects `\??\`, `\\.\`, `\\?\UNC\`, `\\?\Volume`, drive-relative `C:foo`, NTFS ADS (`:stream`), NUL bytes, symlinks/NTFS junctions (`0x0400`), and nonexistent explicit `--cwd` pre-launch with `EXIT_SANDBOX` (`125`). Long paths (`> 260` chars) work in `--bind`/`--ro-bind` when `LongPathsEnabled=1` and fail closed with `rc=125` (`Win32 error 267`) in `--cwd` due to Windows' `CreateProcessW` `lpCurrentDirectory` limit.
+- **Minimal Executable & MCP Grants**: Non-Python `.exe` targets grant `READ_MASK` (`0x001200A9`) strictly on `[exe]` unless `--ro-bind` / `read_dirs` covers sibling DLLs. In `--mcp` mode, `command[0]` and `_exe_roots()` / `pyvenv.cfg` homes require valid PE (`MZ`) headers and follow **longest-prefix wins with fail-closed tie-breaking** (`max_writable_depth >= max_ro_depth` -> rejected), while `2025-06-18`+ sessions reject JSON-RPC batch arrays (`-32600`).
+- **Concurrency & Recovery**: Global `_AclPathLock` (`Local\WinWrapAclGlobal`) serializes NTFS DACL updates, failed launches roll back newly granted shared-mode ACEs, and if `--cleanup` deletes `win_sandbox.v1` externally, the engine rebuilds the shared profile once automatically on `Win32 error 2`.
+
+### What Is Not Protected (Out-of-Scope Boundaries)
+
+- **Shared Host Namespace & Kernel**: Shares the host kernel and system directories natively readable by `ALL APPLICATION PACKAGES` (`S-1-15-2-1`, e.g. `C:\Windows\System32`, `C:\Program Files`); not a Linux mount namespace or hypervisor VM.
+- **Nested AppContainer**: Cannot nest inside an already-confined AppContainer (`Win32 error 87`).
+- **GUI / `USER32.dll` / Profile / WMI Binaries**: Tools linking desktop/UI DLLs (`WinSta0`, e.g., GUI apps or `node.exe` as a guest — **Node.js works reliably as an external host** driving `wwrap`/`--mcp`), interactive `powershell.exe`, `pwsh.exe`, `certutil.exe`, `robocopy.exe`, `where.exe`, and WMI `platform.*` queries are unsupported and may fail init (`0xC0000142` / `0x8007045A` / `0xC06D007E`) under AppContainer / `JOB_OBJECT_UILIMIT_ALL` (`0xFF`)—especially on Windows 10—even when minimal non-interactive calls like `powershell.exe -NoProfile` or `platform.system()` succeed on newer Windows 11 / Python 3.13+ builds. Standard console binaries and `os.name` / `sys.platform` work reliably across versions.
+
+### Operator Responsibilities
+
+- **Missing Sibling DLLs vs. UI Init Failure**: `0xC0000135` / `0xC0000142` on an unbound folder suggests adding `--ro-bind <exe_dir>` for sibling DLLs, whereas `0xC0000142` on an already-bound directory indicates `USER32.dll`/`SHELL32.dll`/`WinSta0` AppContainer incompatibility.
+- **Shared vs. Isolated `--mcp` Sessions**: In `v0.1.x` shared mode (`win_sandbox.v1`), `--ro-bind` grants inheritable `(OI)(CI)(RX)` ACEs that persist until `--cleanup`, and `--mcp` prints a one-time startup warning to `stderr` when `--isolate-session` is omitted. Launch `--mcp` with `--isolate-session` for strict per-call ACL revocation (`--isolate-session` becomes the default for `--mcp` in `v0.2.0`), and pass `--python <path>` when running frozen `wwrap.exe --mcp` to enable `run_sandboxed_python`.
 
 ---
 
@@ -179,7 +198,7 @@ wwrap --mcp [--ro-bind <dir>] [--bind <dir>] [--cwd <dir>] [--python <path>] [--
 | `--isolate-session` | Ephemeral one-shot AppContainer SID deleted after exit |
 | `--mcp` | Zero-dependency JSON-RPC 2.0 MCP server (`run_sandboxed_python`, `run_sandboxed_process`, `get_sandbox_policy` with `python_available`, `duration_ms`, and `sandbox_error`) |
 | `--cleanup` | Clean leftover sandbox temp directories and profiles |
-| `-V`, `--version` | Print `win-wrap 0.1.1` and exit |
+| `-V`, `--version` | Print `win-wrap 0.1.2` and exit |
 | `-h`, `--help` | Display CLI usage |
 
 ### Optional Environment Controls
@@ -193,19 +212,22 @@ wwrap --mcp [--ro-bind <dir>] [--bind <dir>] [--cwd <dir>] [--python <path>] [--
 
 ## 7. Self-Test and Diagnostic Suite
 
-[run_win_sandbox_check.py](run_win_sandbox_check.py) executes **196 verification checks** (`PASS=196 FAIL=0 SKIP=0`, writing redacted `win_sandbox_report_py<XY>[_N].txt`), [run_win_sandbox_field_test.py](run_win_sandbox_field_test.py) runs **17 real-world field checks** (`PASS=17 FAIL=0 SKIP=0`, `win_sandbox_field_report_py<XY>[_N].txt`), and [RUN_ME.bat](RUN_ME.bat) (`--all-pythons`, optional `--no-pause`) discovers all Python `3.10–3.15` installs even off `PATH`:
+[tests/test_win_sandbox.py](tests/test_win_sandbox.py) is the self-test suite (**`202` verification checks** in `v0.1.2`, expected `PASS=202 FAIL=0 SKIP=0`), [run_win_sandbox_check.py](run_win_sandbox_check.py) is the diagnostic runner that collects host telemetry, executes `tests/test_win_sandbox.py`, and writes a redacted report (`win_sandbox_report_py<XY>[_N].txt`), [run_win_sandbox_field_test.py](run_win_sandbox_field_test.py) runs **17 real-world field checks** (`PASS=17 FAIL=0 SKIP=0`, `win_sandbox_field_report_py<XY>[_N].txt`), and [RUN_ME.bat](RUN_ME.bat) (runs `run_win_sandbox_check.py --all-pythons` automatically; pass `--no-pause` in CI/scripts) discovers all Python `3.10–3.15` installs even off `PATH`:
 
 | Category Range | Coverage |
 | :--- | :--- |
 | **A-1 to A-4** | Win32 x64 structs vs. Windows SDK, `0xFF` UI constants, 39 Win32 64-bit pointer signatures, AST stdlib-only audit |
 | **A-5 to A-8** | Env blocks/pure-Python CRT quoting/`path_map`/fail-closed protected-root guards (`GetWindowsDirectoryW` + missing `USERPROFILE`), mocked kernel byte-level launch order, `CancelIoEx` & zero-leak fail-closed behavior |
 | **A-9 to A-12** | Timeouts/bounded capture, `run_python_core` contract, process runner & CLI, `%TEMP%` locks, `_AclPathLock` (`WAIT_ABANDONED`), ancestor dedup, `\??\` / `\\.\` / `C:foo` / ADS raw-path guard, pre-ACL PE `MZ` & `pyvenv.cfg` guard, shared-mode ACL rollback on `CreateProcessW` failure, fail-closed `--cwd`, ephemeral pool drain, 8.3 & NTFS junction (`0x0400`) rejection |
-| **A-13 to A-15** | `STATE_DIR` / lean `py_mirror` (`site-packages` opt-in) / crash-safe `pyvenv.cfg` recovery, `--mcp` JSON-RPC `oneOf` / frozen `--python` / strict `command[0]` & `pyvenv.cfg` allowlist / ADS & `\??\` / 8.3 policy, `0.1.1` & non-mutating `win_wrap` import |
-| **B & B-MCP** | Live AppContainer confinement: TCP/UDP/loopback blocks, OOM & fork-bomb kills, `%USERPROFILE%` & live `mklink /J` junction blocks, live MCP forged `pyvenv.cfg` & `command[0]` exploit regression tests, CLI `stdin`/UTF-8/ADS/`\??\`, 4-thread `isolate_session` + nested Arabic `.venv` DACL concurrency, `7a`/`7b` benchmarks, `venv`, cleanup |
+| **A-13 to A-15** | `STATE_DIR` / lean `py_mirror` (`site-packages` opt-in) / crash-safe `pyvenv.cfg` recovery, `--mcp` JSON-RPC `oneOf` / frozen `--python` / `longest-prefix` `command[0]` & `pyvenv.cfg` allowlist / shared-mode `stderr` warning / `2025-06-18` batch rejection / ADS & `\??\` / 8.3 policy, `0.1.2` PEP 639 packaging & non-mutating `win_wrap` import |
+| **B & B-MCP** | Live AppContainer confinement (resilient per-scenario runner): TCP/UDP/loopback blocks, OOM & fork-bomb kills, `%USERPROFILE%`, live `mklink /J` junction rejection & `4g)` junction-in-`--bind` ACL inheritance non-propagation guard, live MCP forged `pyvenv.cfg` & `command[0]` exploit regression tests, CLI `stdin`/UTF-8/ADS/`\??\`, 4-thread `isolate_session` + nested Arabic `.venv` DACL concurrency, `7a`/`7b` benchmarks, `venv`, cleanup |
 
 ---
 
 ## 8. Post-Optimization Empirical Results: Windows 11 and Windows 10
+
+> [!NOTE]
+> **Single Source of Truth for Benchmarks**: All detailed latency, memory, and cross-OS throughput figures live in this section (other docs link here rather than duplicating numbers). The 8-environment Windows 10 & 11 tables below were recorded on `v0.1.1` (`196/196` + `17/17`, plus standalone PyInstaller `--onedir` `wwrap.exe` at `17.17 MiB` / `53` files / `~140 ms` warm from a Python-less `.NET 10` host). `v0.1.2` keeps the `_execute` hot path unchanged and expands `tests/test_win_sandbox.py` to `202` checks (`+6` checks).
 
 All measurements were collected under non-admin user accounts (`Administrator: False`) using local workloads and closed `127.0.0.1` loopback sinks with zero external network traffic.
 

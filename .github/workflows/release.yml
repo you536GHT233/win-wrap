@@ -1,0 +1,107 @@
+name: Win-wrap Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-and-release:
+    name: Build Standalone wwrap.exe (--onedir) & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Verify tag matches package version
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $modVer = (python -B -c "import sys; sys.path.insert(0, 'lib'); import win_sandbox; print(win_sandbox.__version__)" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to read win_sandbox.__version__ (exit code $LASTEXITCODE)."
+            exit 1
+          }
+          if ($tagVer -ne $modVer) {
+            Write-Error "Tag version ($tagVer) does not match lib/win_sandbox.py __version__ ($modVer)."
+            exit 1
+          }
+          Write-Host "Verified release version: $modVer"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Freeze standalone wwrap.exe (--onedir)
+        run: pyinstaller --onedir --clean --noconfirm --name wwrap --console lib/win_sandbox.py
+
+      - name: Smoke-test frozen wwrap.exe
+        shell: pwsh
+        run: |
+          $expected = "win-wrap " + "${{ github.ref_name }}".TrimStart("v")
+          $ver = (& .\dist\wwrap\wwrap.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "wwrap.exe --version exited with $LASTEXITCODE"
+            exit 1
+          }
+          Write-Host "Frozen binary reports: $ver"
+          if ($ver -ne $expected) {
+            Write-Error "Unexpected --version output: '$ver' (expected '$expected')"
+            exit 1
+          }
+          & .\dist\wwrap\wwrap.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "wwrap.exe --help exited with $LASTEXITCODE"
+            exit 1
+          }
+
+      - name: Package ZIP archive and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $zipName = "win-wrap-${{ github.ref_name }}-win-x64-onedir.zip"
+          $zipPath = Join-Path "release-assets" $zipName
+          Compress-Archive -Path "dist\wwrap" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path (Resolve-Path "release-assets") "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content -Path $sumsPath
+
+      - name: Generate artifact build provenance attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $assets = Get-ChildItem -Path "release-assets" -File | ForEach-Object { $_.FullName }
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "Win-wrap $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to publish GitHub Release $tag (exit code $LASTEXITCODE)"
+            exit $LASTEXITCODE
+          }

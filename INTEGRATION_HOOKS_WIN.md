@@ -1,10 +1,10 @@
 [English](INTEGRATION_HOOKS_WIN.md) | [Arabic version](INTEGRATION_HOOKS_WIN.ar.md) · [Home](README.md) · [Beginner & API Manual](USAGE.md) · [Technical Architecture](WIN_SANDBOX.md) · [Security Policy](SECURITY.md)
 
-# Complete Integration Guide `Win-wrap` (`wwrap`) — `v0.1.1`
+# Complete Integration Guide `Win-wrap` (`wwrap`) — `v0.1.2`
 
 ### Four production-ready integration surfaces: AI Agent MCP stdio tools (`--mcp`), direct Python library API, orchestrator drop-in hooks, and standalone zero-Python `wwrap.exe` bundling for C#, Rust, Go, C++, and Node.js.
 
-Requires zero external packages (**Python `3.10`–`3.15`**, stdlib only; verified **`PASS=196 FAIL=0 SKIP=0`** + **`PASS=17 FAIL=0 SKIP=0`** on **Windows 11 x64 `3.13.15`** and across **7 Windows 10 x64 Python installs (`3.10.11`, `3.11.9`, `3.12.10` ×2, `3.14.10`, `3.15.2` ×2)** with automatic `%LOCALAPPDATA%\win_wrap\py_mirror` non-admin runtime staging).
+Requires zero external packages (**Python `3.10`–`3.15`**, stdlib + `ctypes` only, 39 bound Win32 functions; see **[WIN_SANDBOX.md §8](WIN_SANDBOX.md#8-post-optimization-empirical-results-windows-11-and-windows-10)** for the full Windows 10 & 11 verification matrix and performance benchmarks).
 
 ---
 
@@ -54,7 +54,7 @@ Confirm the stdio JSON-RPC server replies cleanly before configuring an AI clien
 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | wwrap --mcp
 ```
 
-Expected output carries `"serverInfo": {"name": "win-wrap", "version": "0.1.1"}` and `"capabilities": {"tools": {"listChanged": false}}`. Captured tool streams (`stdout`/`stderr`) are safely bounded at `100,000` characters per stream.
+Expected output carries `"serverInfo": {"name": "win-wrap", "version": "0.1.2"}` and `"capabilities": {"tools": {"listChanged": false}}`. Captured tool streams (`stdout`/`stderr`) are safely bounded at `100,000` characters per stream. Note: when `2025-06-18` (or newer) is negotiated, JSON-RPC batch arrays are rejected with `-32600` per the MCP specification.
 
 ### Tools Exposed Over JSON-RPC 2.0 (`tools/list` / `tools/call`)
 
@@ -67,9 +67,9 @@ Expected output carries `"serverInfo": {"name": "win-wrap", "version": "0.1.1"}`
 > [!IMPORTANT]
 > **Operator Security Policy**:
 > - **Hard Ceilings**: Operator flags `--mem`, `--timeout`, and `--max-procs` enforce strict upper caps (`--timeout` also overrides the default when omitted by the AI client).
-> - **Default-Deny Directories & Strict `command[0]` / `pyvenv.cfg` Boundary**: Without `--ro-bind` or `--bind`, every agent-supplied `read_dirs`, `write_dirs`, or `cwd` is rejected cleanly before process launch (scratch-only isolated calls still succeed); `..` traversal, `\??\` / `\\.\` / `\\?\Volume` prefixes, drive-relative `C:foo`, NTFS ADS (`:stream`), nonexistent explicit `cwd` (`rc=125`), and read-only dirs passed as write targets are blocked. In `run_sandboxed_process`, `command[0]` must be a valid Windows PE (`MZ`) executable located inside trusted Windows system directories (`System32`, `SysWOW64`, direct `SystemRoot`), explicit operator `--ro-bind` roots, or trusted Python roots (never writable `--bind`/`cwd` folders unless also in `--ro-bind`), and forged `pyvenv.cfg` `home` targets are rejected before any ACL grant.
+> - **Default-Deny Directories & Strict `command[0]` (`longest-prefix`) / `pyvenv.cfg` Boundary**: Without `--ro-bind` or `--bind`, every agent-supplied `read_dirs`, `write_dirs`, or `cwd` is rejected cleanly before process launch (scratch-only isolated calls still succeed); `..` traversal, `\??\` / `\\.\` / `\\?\Volume` prefixes, drive-relative `C:foo`, NTFS ADS (`:stream`), nonexistent explicit `cwd` (`rc=125`), and read-only dirs passed as write targets are blocked. In `run_sandboxed_process`, `command[0]` must be a valid Windows PE (`MZ`) executable located inside trusted Windows system directories (`System32`, `SysWOW64`, direct `SystemRoot`), explicit operator `--ro-bind` roots, or trusted Python roots, evaluated with **longest-prefix wins and fail-closed tie-breaking** (`max_writable_depth >= max_ro_depth` -> rejected) so binaries dropped in a nested writable scratch folder (e.g., `.sandbox_scratch` inside a `--ro-bind` workspace) are blocked, and forged `pyvenv.cfg` `home` targets are rejected before any ACL grant.
 > - **Frozen `wwrap.exe --mcp` & `--python`**: When running as a standalone frozen `wwrap.exe`, `run_sandboxed_python` is automatically hidden from `tools/list` (`"python_available": false` in `get_sandbox_policy`) and fails closed (`exit_code: 125`, `sandbox_error: true`) if invoked directly—unless the operator passes an explicit non-reparse `--python <path>` (such as an adjacent Embeddable Python `python.exe`).
-> - **Per-Call Isolation (`--isolate-session`)**: In default shared `--mcp` mode (`isolate_session=false`), inherited `(OI)(CI)(RX)` NTFS ACEs granted to the shared `win_sandbox.v1` AppContainer SID remain cached until `--cleanup` (so later calls can still read folders granted by an earlier call). Pass `--isolate-session` on the server command line to enforce strict per-call SID/ACL revocation between every tool call, backed by the pre-warmed ephemeral session pool, ancestor deduplication, and the unified global NTFS DACL lock (`_AclPathLock`).
+> - **Per-Call Isolation (`--isolate-session`) & Shared-Mode Startup Warning**: In default `v0.1.x` shared `--mcp` mode (`isolate_session=false`), the server emits a one-time warning on `stderr` at startup (never `stdout`) because inherited `(OI)(CI)(RX)` NTFS ACEs granted to the shared `win_sandbox.v1` SID remain cached until `--cleanup` and stay visible to later calls. Pass `--isolate-session` for strict per-call SID/ACL revocation (`--isolate-session` becomes the default for `--mcp` in `v0.2.0`).
 > - **Result Contract**: Execution tools return JSON `{"exit_code": int, "timed_out": bool, "sandbox_error": bool, "duration_ms": float, "stdout": str, "stderr": str}` and set `"isError": true` on any non-zero exit (`timed_out: true` when `exit_code == 124`; `sandbox_error: true` when `exit_code` is `124`, `125`, or `126`, distinguishing sandbox failures from normal non-zero app exits).
 
 ---
@@ -331,7 +331,7 @@ pyinstaller --onedir --clean --name wwrap --console lib/win_sandbox.py
 # py -m nuitka --standalone --output-filename=wwrap.exe lib/win_sandbox.py
 ```
 
-Outputs `dist\wwrap\wwrap.exe` (`17.17 MiB` / `53` files on Python `3.13`, `~140 ms` warm latency from a Python-less `.NET 10` host; ship the `dist\wwrap\` directory with your app), supporting every CLI and `--mcp` option identically to `wwrap` (pass `--python <path>` to `wwrap.exe --mcp` when you also want `run_sandboxed_python` enabled).
+Outputs `dist\wwrap\wwrap.exe` (ship the `dist\wwrap\` directory with your app; see [WIN_SANDBOX.md §8](WIN_SANDBOX.md#8-post-optimization-empirical-results-windows-11-and-windows-10) for bundle size and warm latency benchmarks), supporting every CLI and `--mcp` option identically to `wwrap` (pass `--python <path>` to `wwrap.exe --mcp` when you also want `run_sandboxed_python` enabled). Prebuilt ZIP releases include `SHA256SUMS.txt` and GitHub build provenance attestations.
 
 > [!TIP]
 > **Startup Speed (`--onedir` vs `--onefile`) & Persistent Host**:

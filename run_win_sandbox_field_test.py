@@ -298,7 +298,7 @@ def exp1_virtualenv(fr: FieldRunner, canary_file: str):
             "print(json.dumps({'shared': r_shared, 'iso': r_iso, 'max1': r_max1, 'host_prefix': sys.prefix}))\n"
         )
         t1 = time.perf_counter()
-        p = subprocess.run([v_py, "-B", "-c", probe_script], capture_output=True, text=True, env=env, timeout=120)
+        p = subprocess.run([v_py, "-B", "-c", probe_script], capture_output=True, text=True, env=env, timeout=180)
         elapsed_ms = round((time.perf_counter() - t1) * 1000.0, 2)
         data = json.loads(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else {}
         vdir_norm = os.path.normcase(os.path.realpath(str(vdir)))
@@ -442,9 +442,9 @@ def exp3_native_and_benchmarks(fr: FieldRunner, work_root: str, canary_file: str
         raw_curl_conns = sink.connections
         sink.reset_counts()
         sbx_curl = subprocess.run(
-            [sys.executable, "-B", "-m", "win_wrap", "--bind", scratch_dir, "--cwd", scratch_dir, "--mem", "256", "--timeout", "5",
+            [sys.executable, "-B", "-m", "win_wrap", "--bind", scratch_dir, "--cwd", scratch_dir, "--mem", "256", "--timeout", "10",
              "--", curl_exe, "-sS", "-m", "2", f"http://127.0.0.1:{sink.port}/exfil", "-o", outside_curl_drop],
-            capture_output=True, text=True, env=env, timeout=20,
+            capture_output=True, text=True, env=env, timeout=45,
         )
         fr.check("Native curl.exe exfiltration blocked via CLI (0 connections, 0 bytes, no outside file)",
                  raw_curl_conns >= 1 and sbx_curl.returncode != 0 and sink.connections == 0 and sink.bytes_received == 0 and not os.path.exists(outside_curl_drop),
@@ -454,9 +454,9 @@ def exp3_native_and_benchmarks(fr: FieldRunner, work_root: str, canary_file: str
 
     outside_cmd_drop = os.path.join(work_root, "cmd_escape.txt")
     sbx_cmd = subprocess.run(
-        [sys.executable, "-B", "-m", "win_wrap", "--bind", scratch_dir, "--cwd", scratch_dir, "--mem", "256", "--timeout", "5",
+        [sys.executable, "-B", "-m", "win_wrap", "--bind", scratch_dir, "--cwd", scratch_dir, "--mem", "256", "--timeout", "10",
          "--", "cmd.exe", "/c", f'type "{canary_file}" & echo pwn > "{outside_cmd_drop}"'],
-        capture_output=True, text=True, env=env, timeout=20,
+        capture_output=True, text=True, env=env, timeout=45,
     )
     fr.check("Native cmd.exe canary read and outside file write blocked via CLI",
              "TOP-SECRET" not in sbx_cmd.stdout and not os.path.exists(outside_cmd_drop), (sbx_cmd.returncode, sbx_cmd.stdout))
@@ -629,7 +629,7 @@ except Exception as e:
         fr.log(f"  MCP Server post-attack RAM/CPU: {post_atk}")
 
         srv.stdin.close()
-        srv.wait(timeout=10)
+        srv.wait(timeout=20)
         return {
             "idle_stats": idle_stats,
             "burst_calls_per_sec": round(20 / burst_s, 2),

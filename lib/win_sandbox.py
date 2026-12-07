@@ -33,7 +33,7 @@ import threading
 from ctypes import (Structure, byref, c_int32, c_int64, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p, c_wchar_p,
                     sizeof)
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 __all__ = ["__version__", "run_process_windows", "run_python_windows", "run_python_core", "cleanup_sandbox", "probe", "is_supported",
            "describe_limits", "cli_main", "SandboxError", "EXIT_TIMEOUT", "EXIT_SANDBOX", "EXIT_UNSUPPORTED"]
@@ -3212,6 +3212,12 @@ _MCP_INSTRUCTIONS = (
     "and bounded memory, process count and wall-clock time. Directories can be exposed to a run only when the server "
     "operator allowed them; read_dirs, write_dirs and cwd outside the allowed directories are rejected."
 )
+_MCP_SHARED_MODE_WARNING = (
+    "win-wrap warning: --mcp is running in shared session mode (without --isolate-session). "
+    "Read-only NTFS ACEs granted to the shared AppContainer SID persist until `wwrap --cleanup` "
+    "and remain visible to subsequent tool calls. Pass --isolate-session for strict per-call isolation "
+    "(--isolate-session will become the default for --mcp in v0.2.0).\n"
+)
 
 
 def _mcp_tools(policy: dict = None) -> list:
@@ -3306,6 +3312,23 @@ def _mcp_within(path: str, roots) -> bool:
     return False
 
 
+def _mcp_max_match_depth(path: str, roots) -> int:
+    """Returns the longest matching canonical root prefix length containing `path`, or -1 if none match."""
+    try:
+        target = _mcp_norm(path)
+    except SandboxError:
+        return -1
+    best = -1
+    for root in roots:
+        try:
+            base = _mcp_norm(root)
+        except SandboxError:
+            continue
+        if _within_canon(target, base) and len(base) > best:
+            best = len(base)
+    return best
+
+
 def _mcp_dir_list(value, roots, label: str) -> list:
     if value is None:
         return []
@@ -3382,8 +3405,11 @@ def _mcp_validate_command(command, policy: dict, write_dirs: list, cwd) -> tuple
         raise ValueError(f"command executable is not a valid Windows PE binary (missing MZ header): {raw_exe}")
     explicit_ro = list(policy.get("ro_roots") or [])
     writable = list(policy.get("rw_roots") or []) + list(write_dirs or []) + ([cwd] if cwd else [])
-    if writable and _mcp_within(exe, writable) and not (explicit_ro and _mcp_within(exe, explicit_ro)):
-        raise ValueError(f"command executable is inside a writable directory not explicitly allowed read-only by the operator: {raw_exe}")
+    if writable:
+        max_writable_depth = _mcp_max_match_depth(exe, writable)
+        max_ro_depth = _mcp_max_match_depth(exe, explicit_ro) if explicit_ro else -1
+        if max_writable_depth >= 0 and max_writable_depth >= max_ro_depth:
+            raise ValueError(f"command executable is inside a writable directory not explicitly allowed read-only by the operator: {raw_exe}")
     allowed_spec = _mcp_allowed_exe_roots(policy)
     if not _path_in_allowed_exe_roots(exe, allowed_spec):
         raise ValueError(f"command executable is outside trusted system directories and operator-allowed read roots: {raw_exe}")
@@ -3394,6 +3420,11 @@ def _mcp_validate_command(command, policy: dict, write_dirs: list, cwd) -> tuple
     for r in exe_roots:
         if not _path_in_allowed_exe_roots(r, allowed_spec):
             raise ValueError(f"command executable/pyvenv.cfg root is outside allowed operator roots: {r}")
+        if writable:
+            r_w_depth = _mcp_max_match_depth(r, writable)
+            r_ro_depth = _mcp_max_match_depth(r, explicit_ro) if explicit_ro else -1
+            if r_w_depth >= 0 and r_w_depth >= r_ro_depth:
+                raise ValueError(f"command executable/pyvenv.cfg root is inside a writable directory not explicitly allowed read-only by the operator: {r}")
     return cmd, allowed_spec
 
 
@@ -3490,7 +3521,13 @@ def _mcp_error(mid, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
-def _mcp_handle(msg, policy: dict, runners: dict):
+def _mcp_batches_disallowed(session: dict) -> bool:
+    """Returns True when the negotiated MCP protocol version removed JSON-RPC batching (2025-06-18+)."""
+    ver = session.get("protocol_version") if session else None
+    return isinstance(ver, str) and ver >= "2025-06-18"
+
+
+def _mcp_handle(msg, policy: dict, runners: dict, session: dict = None):
     """Returns the response object for one JSON-RPC message, or None for notifications and client responses."""
     if not isinstance(msg, dict):
         return _mcp_error(None, -32600, "Invalid Request")
@@ -3512,6 +3549,8 @@ def _mcp_handle(msg, policy: dict, runners: dict):
     if method == "initialize":
         requested = params.get("protocolVersion")
         version = requested if requested in MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSIONS[0]
+        if session is not None:
+            session["protocol_version"] = version
         return _mcp_reply(mid, {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
                                 "serverInfo": {"name": MCP_SERVER_NAME, "version": __version__},
                                 "instructions": _MCP_INSTRUCTIONS})
@@ -3550,7 +3589,7 @@ def _mcp_handle(msg, policy: dict, runners: dict):
     return _mcp_error(mid, -32601, f"Method not found: {method}")
 
 
-def _mcp_serve(cfg: dict = None, stdin=None, stdout=None, *, _run_python=None, _run_process=None) -> int:
+def _mcp_serve(cfg: dict = None, stdin=None, stdout=None, stderr=None, *, _run_python=None, _run_process=None) -> int:
     """Runs the MCP server: newline-delimited JSON-RPC 2.0 messages on stdin, responses on stdout (nothing else is ever
     written to stdout). `stdin` / `stdout` are binary streams (default: the process standard streams)."""
     import json
@@ -3559,6 +3598,18 @@ def _mcp_serve(cfg: dict = None, stdin=None, stdout=None, *, _run_python=None, _
     runners = {"python": _run_python or run_python_windows, "process": _run_process or run_process_windows}
     inp = stdin if stdin is not None else sys.stdin.buffer
     out = stdout if stdout is not None else sys.stdout.buffer
+    err_stream = stderr if stderr is not None else sys.stderr
+    session = {"protocol_version": None}
+
+    if not policy["isolate_session"] and err_stream is not None:
+        try:
+            try:
+                err_stream.write(_MCP_SHARED_MODE_WARNING)
+            except TypeError:
+                err_stream.write(_MCP_SHARED_MODE_WARNING.encode("utf-8"))
+            err_stream.flush()
+        except OSError:
+            pass
 
     def send(obj) -> None:
         out.write((json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii"))
@@ -3578,14 +3629,17 @@ def _mcp_serve(cfg: dict = None, stdin=None, stdout=None, *, _run_python=None, _
                 send(_mcp_error(None, -32700, "Parse error"))
                 continue
             if isinstance(msg, list):
+                if _mcp_batches_disallowed(session):
+                    send(_mcp_error(None, -32600, f"Invalid Request: JSON-RPC batching is not supported in MCP protocol version {session['protocol_version']}"))
+                    continue
                 if not msg:
                     send(_mcp_error(None, -32600, "Invalid Request"))
                     continue
-                replies = [r for r in (_mcp_handle(m, policy, runners) for m in msg) if r is not None]
+                replies = [r for r in (_mcp_handle(m, policy, runners, session) for m in msg) if r is not None]
                 if replies:
                     send(replies)
                 continue
-            reply = _mcp_handle(msg, policy, runners)
+            reply = _mcp_handle(msg, policy, runners, session)
             if reply is not None:
                 send(reply)
     except OSError:

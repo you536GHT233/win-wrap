@@ -1,6 +1,6 @@
 [English](USAGE.md) | [Arabic version](USAGE.ar.md) · [Home](README.md) · [MCP & Multi-Language Hooks](INTEGRATION_HOOKS_WIN.md) · [Technical Architecture](WIN_SANDBOX.md) · [Security Policy](SECURITY.md)
 
-# Win-wrap (`wwrap`) Beginner & User Manual (`v0.1.1`)
+# Win-wrap (`wwrap`) Beginner & User Manual (`v0.1.2`)
 
 ### A step-by-step guide for first-time users and developers: verify your Windows PC, install or download `wwrap.exe`, use everyday CLI/Python/MCP options, and solve common issues.
 
@@ -40,7 +40,7 @@ python -B tests/test_win_sandbox.py
 ```
 
 - **[RUN_ME.bat](RUN_ME.bat)** automatically discovers installed Python `3.10–3.15` runtimes (even off `PATH`) and writes temporary redacted reports (`win_sandbox_report_py<XY>.txt` / `win_sandbox_field_report_py<XY>.txt`); pass `--no-pause` in CI or scripts.
-- Expect **`Result: PASS=196  FAIL=0  SKIP=0`** from `tests/test_win_sandbox.py` (and **`PASS=17  FAIL=0  SKIP=0`** from `run_win_sandbox_field_test.py`).
+- Expect **`Result: PASS=202  FAIL=0  SKIP=0`** from the self-test suite **[tests/test_win_sandbox.py](tests/test_win_sandbox.py)** (which is also executed by the diagnostic runner **[run_win_sandbox_check.py](run_win_sandbox_check.py)**) and **`PASS=17  FAIL=0  SKIP=0`** from **[run_win_sandbox_field_test.py](run_win_sandbox_field_test.py)**.
 - On Linux or macOS, `tests/test_win_sandbox.py` and `run_win_sandbox_check.py` print a `SKIP` notice and exit `0` cleanly.
 
 ---
@@ -80,7 +80,7 @@ pyinstaller --onedir --clean --name wwrap lib/win_sandbox.py
 > [!TIP]
 > **Performance Tip (`--onedir` vs `--onefile` & Persistent Mode)**: Prefer `--onedir` (or Nuitka `--standalone`) over PyInstaller `--onefile`, because `--onefile` unpacks the bundled Python runtime into `%TEMP%` on every invocation and adds startup latency (use `--onefile` only if a single file matters more than startup speed). For high-frequency repeated calls, keep a single long-lived Python library host or **`wwrap.exe --mcp`** process running instead of spawning a fresh CLI process per command.
 
-1. Ship the `dist\wwrap\` folder (`wwrap.exe` and its sibling files — `17.17 MiB` / `53` files on Python `3.13`, `~140 ms` warm latency from a Python-less `.NET 10` host) inside your **C#, Rust, Go, C++, Node.js, or Electron** app folder. End users **do not need Python installed** to run native binaries or `wwrap.exe --mcp` (`run_sandboxed_process` + `get_sandbox_policy`).
+1. Ship the `dist\wwrap\` folder (`wwrap.exe` and its sibling files; see [WIN_SANDBOX.md §8](WIN_SANDBOX.md#8-post-optimization-empirical-results-windows-11-and-windows-10) for bundle size and warm latency benchmarks) inside your **C#, Rust, Go, C++, Node.js, or Electron** app folder. End users **do not need Python installed** to run native binaries or `wwrap.exe --mcp` (`run_sandboxed_process` + `get_sandbox_policy`). Prebuilt ZIP releases include `SHA256SUMS.txt` and GitHub build provenance attestations.
 2. *(Optional for `.py` scripts or `run_sandboxed_python` on Python-less PCs)*: Extract Microsoft's official **Windows Embeddable Python** ZIP (`python-3.x-embed-amd64.zip`) next to `wwrap.exe` (e.g. `bin\py_embed\`) and pass it either on the CLI or via `--python` in `--mcp` mode:
 
 ```powershell
@@ -112,7 +112,7 @@ wwrap.exe --ro-bind C:\MyApp\bin\py_embed --bind C:\MyApp\job_scratch --cwd C:\M
 
 ```python
 from win_wrap import (
-    __version__,            # "0.1.1"
+    __version__,            # "0.1.2"
     run_process_windows,    # Run any Windows .exe or command line
     run_python_windows,     # Run Python code via stdin (never written to disk)
     run_python_core,        # Adapter for core.run_python orchestrators
@@ -142,6 +142,7 @@ stdout, stderr, rc = run_process_windows(
     write_dirs=(),          # Extra writable folders
     env=None,               # Extra env vars merged onto clean minimal sandbox environment
     stdin_data=None,        # Optional str or bytes piped to stdin
+    # Keyword-only parameters (*):
     profile_name=None,      # Optional custom AppContainer profile name
     isolate_session=False,  # Disposable per-run profile deleted immediately on exit
 )
@@ -150,11 +151,13 @@ stdout, stderr, rc = run_process_windows(
 #### `run_python_windows(...) -> tuple[str, str, int]`
 
 ```python
+# Parameters after `memory_limit_mb` are keyword-only (`*`) in the function signature.
 stdout, stderr, rc = run_python_windows(
     code,                   # Python source string sent over stdin
     timeout=30,
     cwd=None,
     memory_limit_mb=512,
+    # Keyword-only parameters (* — must be passed by name):
     python_exe=None,        # Custom python.exe or venv\Scripts\python.exe (Store stubs rejected)
     max_processes=2,
     read_dirs=(),
@@ -188,7 +191,7 @@ Invoke via `wwrap`, `win-wrap`, `win-sandbox`, `python -m win_wrap`, or standalo
 | `--isolate-session` | `isolate_session=True` | One-shot disposable container profile (concurrency-safe via ancestor dedup & global NTFS DACL lock) |
 | `--mcp` | MCP stdio server | Expose `run_sandboxed_python`, `run_sandboxed_process` & `get_sandbox_policy` over JSON-RPC 2.0 |
 | `--cleanup` | `cleanup_sandbox()` | Sweep leftover temporary directories and orphaned session profiles |
-| `-V`, `--version` | — | Print `win-wrap 0.1.1` and exit `0` |
+| `-V`, `--version` | — | Print `win-wrap 0.1.2` and exit `0` |
 | `-h`, `--help` | — | Print CLI help and exit `0` |
 
 Invalid CLI flags, `--python` without `--mcp`, or missing `-- <command>` return exit code `2`. The CLI automatically forwards piped/redirected `stdin` (up to `MAX_CAPTURE_BYTES`, e.g. `echo print(1) | wwrap -- python -`, without hanging on `DEVNULL` or idle pipes) and emits UTF-8 on piped `stdout`/`stderr` even when `PYTHONUTF8`/`PYTHONIOENCODING` are unset. Optional runtime environment controls: `WIN_WRAP_MIRROR_SITE_PACKAGES=1` (include global `Lib\site-packages` in `py_mirror`) and `WIN_WRAP_DISABLE_SESSION_POOL=1` (disable background pre-warming for `isolate_session=True`).

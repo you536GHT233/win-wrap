@@ -33,7 +33,7 @@ python -B run_win_sandbox_field_test.py
 
 </div>
 
-- [run_win_sandbox_check.py](run_win_sandbox_check.py): النتيجة المطلوبة **`PASS=196  FAIL=0  SKIP=0`**.
+- [tests/test_win_sandbox.py](tests/test_win_sandbox.py) (يُشغَّل مباشرةً أو عبر المشغّل التشخيصي [run_win_sandbox_check.py](run_win_sandbox_check.py)): النتيجة المطلوبة **`PASS=202  FAIL=0  SKIP=0`**.
 - [run_win_sandbox_field_test.py](run_win_sandbox_field_test.py): النتيجة المطلوبة **`PASS=17  FAIL=0  SKIP=0`**.
 - تحقق كذلك من البيئات الوهمية (`venv`): تذكّر اشتراط `max_processes >= 2` لأن `venvlauncher.exe` يطلق المفسّر الأساسي كعملية تابعة.
 

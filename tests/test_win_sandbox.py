@@ -1353,13 +1353,14 @@ class _Recorder:
         return self.out, self.err, self.rc
 
 
-def _mcp_session(messages, cfg_args=(), run_python=None, run_process=None):
+def _mcp_session(messages, cfg_args=(), run_python=None, run_process=None, stderr=None):
     """Feeds JSON-RPC messages (dict, list, or raw str) through the MCP server loop; returns (rc, responses, raw_output)."""
     lines = [m if isinstance(m, str) else json.dumps(m) for m in messages]
     stdin = io.BytesIO(("\n".join(lines) + "\n").encode("utf-8"))
     stdout = io.BytesIO()
+    err_buf = stderr if stderr is not None else io.StringIO()
     cfg = W._parse_cli_args(["--mcp", *cfg_args])
-    rc = W._mcp_serve(cfg, stdin=stdin, stdout=stdout, _run_python=run_python or _Recorder(), _run_process=run_process or _Recorder())
+    rc = W._mcp_serve(cfg, stdin=stdin, stdout=stdout, stderr=err_buf, _run_python=run_python or _Recorder(), _run_process=run_process or _Recorder())
     raw = stdout.getvalue().decode("ascii")
     return rc, [json.loads(ln) for ln in raw.splitlines() if ln.strip()], raw
 
@@ -1860,6 +1861,47 @@ def part_a_release():
         check("MCP command[0] guard allows System32 cmd.exe, trusted host Python, and PE binaries inside operator --ro-bind",
               all(r["result"]["isError"] is False for r in rs_cmd_ok) and len(rec_cmd_ok.calls) == 3,
               (rs_cmd_ok, rec_cmd_ok.calls))
+
+        # Longest-prefix regression checks for overlapping --ro-bind / --bind roots
+        nest_ws = tempfile.mkdtemp(prefix="winsbx_mcp_nest_")
+        try:
+            nest_scratch = os.path.join(nest_ws, ".sandbox_scratch")
+            os.makedirs(nest_scratch, exist_ok=True)
+            nest_evil_pe = os.path.join(nest_scratch, "dropped.exe")
+            Path(nest_evil_pe).write_bytes(b"MZ-nested-rw")
+            rec_nest1 = _Recorder()
+            _rc, rs_nest1, _raw = _mcp_session([
+                _call(1, "run_sandboxed_process", {"command": [nest_evil_pe]}),
+            ], cfg_args=["--ro-bind", nest_ws, "--bind", nest_scratch, "--cwd", nest_scratch], run_process=rec_nest1)
+            check("MCP command[0] longest-prefix: writable dir nested inside --ro-bind (.sandbox_scratch in workspaceFolder) is rejected",
+                  rs_nest1[0]["result"]["isError"] is True
+                  and rs_nest1[0]["result"]["content"][0]["text"].startswith("Invalid arguments:")
+                  and rec_nest1.calls == [], (rs_nest1, rec_nest1.calls))
+
+            nest_ro_sub = os.path.join(nest_ws, "ro_tools")
+            os.makedirs(nest_ro_sub, exist_ok=True)
+            nest_ro_pe = os.path.join(nest_ro_sub, "helper.exe")
+            Path(nest_ro_pe).write_bytes(b"MZ-nested-ro")
+            rec_nest2 = _Recorder(out="NEST_RO_OK\n")
+            _rc, rs_nest2, _raw = _mcp_session([
+                _call(1, "run_sandboxed_process", {"command": [nest_ro_pe, "--ok"]}),
+            ], cfg_args=["--bind", nest_ws, "--ro-bind", nest_ro_sub], run_process=rec_nest2)
+            check("MCP command[0] longest-prefix: explicit --ro-bind nested inside writable --bind is allowed",
+                  rs_nest2[0]["result"]["isError"] is False and len(rec_nest2.calls) == 1,
+                  (rs_nest2, rec_nest2.calls))
+
+            tie_pe = os.path.join(nest_ws, "tie_tool.exe")
+            Path(tie_pe).write_bytes(b"MZ-tie")
+            rec_nest3 = _Recorder()
+            _rc, rs_nest3, _raw = _mcp_session([
+                _call(1, "run_sandboxed_process", {"command": [tie_pe]}),
+            ], cfg_args=["--ro-bind", nest_ws, "--bind", nest_ws], run_process=rec_nest3)
+            check("MCP command[0] longest-prefix: tie (same directory in both --ro-bind and --bind) fails closed and is rejected",
+                  rs_nest3[0]["result"]["isError"] is True
+                  and rs_nest3[0]["result"]["content"][0]["text"].startswith("Invalid arguments:")
+                  and rec_nest3.calls == [], (rs_nest3, rec_nest3.calls))
+        finally:
+            shutil.rmtree(nest_ws, ignore_errors=True)
     finally:
         for d in (ro_dir, rw_dir, out_dir):
             shutil.rmtree(d, ignore_errors=True)
@@ -1893,6 +1935,47 @@ def part_a_release():
           and rs[4]["error"]["code"] == -32600, rs)
     check("Batches return one array of responses (notifications omitted); client responses are ignored",
           rs[5] == [{"jsonrpc": "2.0", "id": 8, "result": {}}] and len(rs) == 6, rs[5:])
+
+    # Shared-mode startup warning on stderr (once, stdout stays clean) and silent with --isolate-session
+    warn_err_default = io.StringIO()
+    warn_in = io.BytesIO((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+                          + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n").encode("utf-8"))
+    warn_out = io.BytesIO()
+    with contextlib.redirect_stderr(warn_err_default):
+        rc_warn = W._mcp_serve(W._parse_cli_args(["--mcp"]), stdin=warn_in, stdout=warn_out, _run_python=_Recorder(), _run_process=_Recorder())
+    warn_stdout = warn_out.getvalue().decode("ascii")
+    warn_stderr = warn_err_default.getvalue()
+    iso_err = io.StringIO()
+    _rc_iso_w, _rs_iso_w, iso_raw = _mcp_session([{"jsonrpc": "2.0", "id": 1, "method": "ping"}], cfg_args=["--isolate-session"], stderr=iso_err)
+    check("MCP shared-mode warning prints once on stderr (mentions --isolate-session & v0.2.0), keeps stdout pure JSON-RPC, and is silent with --isolate-session",
+          rc_warn == 0
+          and warn_stderr.count("win-wrap warning:") == 1
+          and "--isolate-session" in warn_stderr and "--cleanup" in warn_stderr and "v0.2.0" in warn_stderr
+          and all(ln.startswith("{") for ln in warn_stdout.splitlines() if ln.strip())
+          and "win-wrap warning" not in warn_stdout
+          and iso_err.getvalue() == "" and iso_raw.strip().startswith("{"),
+          (rc_warn, warn_stderr, warn_stdout, iso_err.getvalue()))
+
+    # MCP 2025-06-18 rejects JSON-RPC batch arrays; legacy 2025-03-26 keeps batching support
+    _rc_b18, rs_b18, _raw_b18 = _mcp_session([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+        [{"jsonrpc": "2.0", "id": 2, "method": "ping"}],
+        [],
+        {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+    ])
+    _rc_b26, rs_b26, _raw_b26 = _mcp_session([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+        [{"jsonrpc": "2.0", "id": 2, "method": "ping"}],
+    ])
+    check("MCP protocol 2025-06-18 rejects JSON-RPC batch arrays (-32600) while legacy 2025-03-26 still allows batches",
+          len(rs_b18) == 4
+          and rs_b18[0]["result"]["protocolVersion"] == "2025-06-18"
+          and rs_b18[1]["error"]["code"] == -32600 and "batch" in rs_b18[1]["error"]["message"].lower()
+          and rs_b18[2]["error"]["code"] == -32600
+          and rs_b18[3] == {"jsonrpc": "2.0", "id": 3, "result": {}}
+          and len(rs_b26) == 2 and rs_b26[0]["result"]["protocolVersion"] == "2025-03-26"
+          and rs_b26[1] == [{"jsonrpc": "2.0", "id": 2, "result": {}}],
+          (rs_b18, rs_b26))
 
     _rc, rs, _raw = _mcp_session([_call(1, "run_sandboxed_python", {"code": "x"})], run_python=_Recorder(raises=RuntimeError("kaput")))
     _rc, rs125, _raw = _mcp_session([_call(1, "run_sandboxed_python", {"code": "x"})], run_python=_Recorder(rc=125, err="Sandbox unavailable: test"))
@@ -1952,10 +2035,14 @@ def part_a_release():
         block = re.search(r"(?ms)^\[project\.scripts\]\s*(.*?)(?=^\[|\Z)", text)
         scripts = {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(r'(?m)^\s*([\w.-]+)\s*=\s*"([\w.]+):(\w+)"', block.group(1) if block else "")}
         resolvable = all(callable(getattr(importlib.import_module(mod), attr, None)) for mod, attr in scripts.values())
-        check("pyproject.toml: name win-wrap, version equals the module version, no runtime dependencies, Beta status, MIT license file",
+        check("pyproject.toml: name win-wrap, version equals module version, setuptools>=77, no runtime dependencies, Beta status, PEP 639 MIT license",
               m_name and m_name.group(1) == "win-wrap" and m_ver and m_ver.group(1) == W.__version__
+              and "setuptools>=77.0.0" in text
               and re.search(r"(?m)^dependencies\s*=\s*\[\s*\]", text) and "Development Status :: 4 - Beta" in text
-              and 'license = {file = "LICENSE"}' in text, (m_name and m_name.group(1), m_ver and m_ver.group(1)))
+              and re.search(r'(?m)^license\s*=\s*"MIT"', text)
+              and re.search(r'(?m)^license-files\s*=\s*\[\s*"LICENSE"\s*\]', text)
+              and "License :: OSI Approved" not in text,
+              (m_name and m_name.group(1), m_ver and m_ver.group(1)))
         check("pyproject.toml console scripts win-wrap, wwrap, and win-sandbox all resolve to callable entry points; packaging includes win_wrap and win_sandbox",
               set(scripts) == {"win-wrap", "wwrap", "win-sandbox"} and resolvable
               and "package-dir" in text and '"win_wrap"' in text and '"win_sandbox"' in text, scripts)
@@ -1970,6 +2057,15 @@ def part_a_release():
               and "Permission is hereby granted, free of charge" in lic.read_text(encoding="utf-8"))
 
 
+def _run_live_scenario(label, fn):
+    """Runs one live Windows scenario block so unexpected environmental errors become clear FAILs instead of aborting the suite."""
+    try:
+        return fn()
+    except Exception as e:
+        check(f"{label} (unexpected environment/runtime error)", False, f"{type(e).__name__}: {e}")
+        return None
+
+
 def part_b_mcp():
     section("B-MCP) Live MCP Server over stdio (python -m win_wrap --mcp)")
     if not IS_WIN:
@@ -1980,169 +2076,213 @@ def part_b_mcp():
     prof = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     tag = os.urandom(4).hex()
     canary = Path(prof) / f"win_sandbox_mcp_canary_{tag}.txt"
-    canary.write_text("MCP-CANARY-" + tag, encoding="utf-8")
     canary_pe = Path(prof) / f"win_sandbox_mcp_canary_pe_{tag}.exe"
-    canary_pe.write_bytes(b"MZ-SECRET-" + tag.encode("ascii"))
     secret_dir = Path(prof) / f"win_sandbox_mcp_secret_dir_{tag}"
-    secret_dir.mkdir(parents=True, exist_ok=True)
     secret_key = secret_dir / "id_rsa"
-    secret_key.write_text("SSH-SECRET-" + tag, encoding="utf-8")
+    canary_ready = False
+    try:
+        canary.write_text("MCP-CANARY-" + tag, encoding="utf-8")
+        canary_pe.write_bytes(b"MZ-SECRET-" + tag.encode("ascii"))
+        secret_dir.mkdir(parents=True, exist_ok=True)
+        secret_key.write_text("SSH-SECRET-" + tag, encoding="utf-8")
+        canary_ready = True
+    except OSError as e:
+        check("Live MCP setup: create USERPROFILE canary files", False, f"{type(e).__name__}: {e}")
+
     env = dict(os.environ, PYTHONPATH=str(HERE.parent / "lib"), PYTHONIOENCODING="utf-8")
     stop = threading.Event()
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(5)
-    port, accepted = srv.getsockname()[1], []
+    srv = None
+    port, accepted = 0, []
+    try:
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        port = srv.getsockname()[1]
 
-    def serve():
-        srv.settimeout(0.3)
-        while not stop.is_set():
+        def serve():
+            srv.settimeout(0.3)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                    accepted.append(1)
+                    c.close()
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+    except OSError as e:
+        check("Live MCP setup: start loopback listener", False, f"{type(e).__name__}: {e}")
+        if srv is not None:
             try:
-                c, _ = srv.accept()
-                accepted.append(1)
-                c.close()
+                srv.close()
+            except OSError:
+                pass
+            srv = None
+
+    proc = None
+    watchdog = None
+    try:
+        proc = subprocess.Popen([sys.executable, "-m", "win_wrap", "--mcp", "--bind", scratch, "--mem", "512", "--timeout", "30"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        watchdog = threading.Timer(240, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        counter = [0]
+
+        def rpc(method, params=None):
+            counter[0] += 1
+            msg = {"jsonrpc": "2.0", "id": counter[0], "method": method}
+            if params is not None:
+                msg["params"] = params
+            proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            return json.loads(line.decode("utf-8")) if line else None
+
+        def tool(name, arguments):
+            resp = rpc("tools/call", {"name": name, "arguments": arguments})
+            return resp, (_tool_payload(resp) if resp and "result" in resp and not resp["result"]["content"][0]["text"].startswith("Invalid") else None)
+
+        def _mcp_init_and_basic():
+            init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "selftest", "version": "0"}})
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            listed = rpc("tools/list")
+            check("Live MCP: initialize and tools/list over a real stdio pipe",
+                  init and init["result"]["serverInfo"]["name"] == "win-wrap" and listed and len(listed["result"]["tools"]) == 3, (init, listed))
+            _rp, p_pol = tool("get_sandbox_policy", {})
+            _r, p = tool("run_sandboxed_python", {"code": "print(6 * 7)"})
+            check("Live MCP: get_sandbox_policy returns active operator policy and run_sandboxed_python returns duration_ms and sandbox_error",
+                  p_pol and p_pol["version"] == W.__version__ and p_pol["rw_roots"] == [scratch]
+                  and p_pol["ceilings"]["memory_limit_mb"] == 512
+                  and p and p["exit_code"] == 0 and p["sandbox_error"] is False
+                  and isinstance(p["duration_ms"], (int, float)) and p["duration_ms"] >= 0, (p_pol, p))
+            check("Live MCP: run_sandboxed_python executes inside the sandbox and returns stdout", p and p["exit_code"] == 0 and p["stdout"].strip() == "42", p)
+            _r, p = tool("run_sandboxed_process", {"command": ["cmd.exe", "/c", "echo MCP_LIVE_OK"]})
+            check("Live MCP: run_sandboxed_process executes a native Windows command", p and p["exit_code"] == 0 and "MCP_LIVE_OK" in p["stdout"], p)
+
+        def _mcp_isolation_and_policy():
+            attack = (
+                "import socket\n"
+                "res = {}\n"
+                "try:\n"
+                f"    open({str(canary)!r}).read(); res['file'] = 'LEAK'\n"
+                "except Exception as e:\n"
+                "    res['file'] = 'BLOCKED:' + type(e).__name__\n"
+                "try:\n"
+                f"    s = socket.create_connection(('127.0.0.1', {port or 9}), timeout=1.0); s.sendall(b'x'); res['net'] = 'LEAK'\n"
+                "except Exception as e:\n"
+                "    res['net'] = 'BLOCKED:' + type(e).__name__\n"
+                "print(res)\n")
+            _r, p = tool("run_sandboxed_python", {"code": attack, "timeout": 20})
+            time.sleep(0.4)
+            check("Live MCP: agent code cannot read the user-profile canary or reach a loopback listener (0 connections)",
+                  p and p["exit_code"] == 0 and "LEAK" not in p["stdout"] and p["stdout"].count("BLOCKED") == 2 and not accepted, (p, accepted))
+            written = os.path.join(scratch, "mcp_out.txt")
+            code = f"open({written!r}, 'w').write('ok')\nprint('written')"
+            _r, p = tool("run_sandboxed_python", {"code": code, "write_dirs": [scratch], "cwd": scratch})
+            check("Live MCP: writing inside an operator-allowed --bind directory works and the file appears on the host",
+                  p and p["exit_code"] == 0 and os.path.isfile(written), p)
+            resp, _p = tool("run_sandboxed_python", {"code": "print(1)", "read_dirs": [outside]})
+            check("Live MCP: read_dirs outside the operator-allowed directories are refused (policy enforced before any sandbox launch)",
+                  resp and resp["result"]["isError"] is True and "outside" in resp["result"]["content"][0]["text"], resp)
+            t0 = time.time()
+            _r, p = tool("run_sandboxed_python", {"code": "while True:\n    pass", "timeout": 2})
+            check("Live MCP: an infinite loop is killed at the timeout and reported as timed_out",
+                  p and p["exit_code"] == 124 and p["timed_out"] is True and time.time() - t0 < 15, p)
+
+        def _mcp_exploits():
+            # Live MCP Exploit Test 1: Forged pyvenv.cfg (home = secret_dir under USERPROFILE) + cmd.exe copied as python.exe inside --bind scratch
+            cmd_src = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+            evil_venv = os.path.join(scratch, "evil_venv")
+            os.makedirs(os.path.join(evil_venv, "Scripts"), exist_ok=True)
+            evil_py = os.path.join(evil_venv, "Scripts", "python.exe")
+            shutil.copy2(cmd_src, evil_py)
+            Path(os.path.join(evil_venv, "pyvenv.cfg")).write_text(f"home = {secret_dir}\n", encoding="utf-8")
+            r_fv_shared, _ = tool("run_sandboxed_process", {"command": [evil_py, "/c", f'type "{secret_key}"'], "isolate_session": False})
+            r_fv_iso, _ = tool("run_sandboxed_process", {"command": [evil_py, "/c", f'type "{secret_key}"'], "isolate_session": True})
+            secret_dir_sids = []
+            if canary_ready and secret_dir.exists():
+                ic_secret_dir = subprocess.run(["icacls", str(secret_dir)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                secret_dir_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_secret_dir)
+            _r_fvr, p_fvr = tool("run_sandboxed_python", {
+                "code": f"try:\n print('LEAK:' + open({str(secret_key)!r}).read())\nexcept PermissionError:\n print('DENIED')\n"
+            })
+            check("Live MCP: forged pyvenv.cfg + copied cmd.exe as python.exe in --bind is blocked (shared & isolated), 0 ACLs granted, secret stays unreadable",
+                  canary_ready
+                  and r_fv_shared and r_fv_shared["result"]["isError"] is True and r_fv_shared["result"]["content"][0]["text"].startswith("Invalid arguments:")
+                  and r_fv_iso and r_fv_iso["result"]["isError"] is True and r_fv_iso["result"]["content"][0]["text"].startswith("Invalid arguments:")
+                  and secret_dir_sids == []
+                  and p_fvr and p_fvr["exit_code"] == 0 and p_fvr["stdout"].strip() == "DENIED" and ("SSH-SECRET-" + tag) not in p_fvr["stdout"],
+                  (canary_ready, r_fv_shared, r_fv_iso, secret_dir_sids, p_fvr))
+
+            # Live MCP Exploit Test 2: command[0] = <secret_file> (both non-PE canary and MZ-prefixed secret under USERPROFILE) in shared mode
+            r_c0_txt, _ = tool("run_sandboxed_process", {"command": [str(canary)], "isolate_session": False})
+            r_c0_pe, _ = tool("run_sandboxed_process", {"command": [str(canary_pe)], "isolate_session": False})
+            c_sids = []
+            if canary_ready:
+                ic_c_txt = subprocess.run(["icacls", str(canary)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                ic_c_pe = subprocess.run(["icacls", str(canary_pe)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                c_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_txt) + re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_pe)
+            read_after_code = (
+                "res = []\n"
+                f"for p in ({str(canary)!r}, {str(canary_pe)!r}):\n"
+                "    try:\n"
+                "        res.append('LEAK:' + repr(open(p, 'rb').read()))\n"
+                "    except PermissionError:\n"
+                "        res.append('DENIED')\n"
+                "print(','.join(res))\n"
+            )
+            _r_c0r, p_c0r = tool("run_sandboxed_python", {"code": read_after_code})
+            check("Live MCP: command[0] pointing to USERPROFILE secret (non-PE or MZ-prefixed) is rejected before ACL grant and stays unreadable",
+                  canary_ready
+                  and r_c0_txt and r_c0_txt["result"]["isError"] is True and r_c0_txt["result"]["content"][0]["text"].startswith("Invalid arguments:")
+                  and r_c0_pe and r_c0_pe["result"]["isError"] is True and r_c0_pe["result"]["content"][0]["text"].startswith("Invalid arguments:")
+                  and c_sids == []
+                  and p_c0r and p_c0r["exit_code"] == 0 and p_c0r["stdout"].strip() == "DENIED,DENIED"
+                  and tag not in p_c0r["stdout"],
+                  (canary_ready, r_c0_txt, r_c0_pe, c_sids, p_c0r))
+
+        _run_live_scenario("Live MCP: initialize & basic execution", _mcp_init_and_basic)
+        _run_live_scenario("Live MCP: isolation & policy", _mcp_isolation_and_policy)
+        _run_live_scenario("Live MCP: exploit regressions", _mcp_exploits)
+    except Exception as e:
+        check("Live MCP: server process startup (unexpected error)", False, f"{type(e).__name__}: {e}")
+    finally:
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if watchdog is not None:
+            watchdog.cancel()
+        stop.set()
+        if srv is not None:
+            try:
+                srv.close()
             except OSError:
                 pass
 
-    threading.Thread(target=serve, daemon=True).start()
-    proc = subprocess.Popen([sys.executable, "-m", "win_wrap", "--mcp", "--bind", scratch, "--mem", "512", "--timeout", "30"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-    watchdog = threading.Timer(240, proc.kill)
-    watchdog.daemon = True
-    watchdog.start()
-    counter = [0]
-
-    def rpc(method, params=None):
-        counter[0] += 1
-        msg = {"jsonrpc": "2.0", "id": counter[0], "method": method}
-        if params is not None:
-            msg["params"] = params
-        proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        line = proc.stdout.readline()
-        return json.loads(line.decode("utf-8")) if line else None
-
-    def tool(name, arguments):
-        resp = rpc("tools/call", {"name": name, "arguments": arguments})
-        return resp, (_tool_payload(resp) if resp and "result" in resp and not resp["result"]["content"][0]["text"].startswith("Invalid") else None)
-
-    try:
-        init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "selftest", "version": "0"}})
-        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        listed = rpc("tools/list")
-        check("Live MCP: initialize and tools/list over a real stdio pipe",
-              init and init["result"]["serverInfo"]["name"] == "win-wrap" and listed and len(listed["result"]["tools"]) == 3, (init, listed))
-        _rp, p_pol = tool("get_sandbox_policy", {})
-        _r, p = tool("run_sandboxed_python", {"code": "print(6 * 7)"})
-        check("Live MCP: get_sandbox_policy returns active operator policy and run_sandboxed_python returns duration_ms and sandbox_error",
-              p_pol and p_pol["version"] == W.__version__ and p_pol["rw_roots"] == [scratch]
-              and p_pol["ceilings"]["memory_limit_mb"] == 512
-              and p and p["exit_code"] == 0 and p["sandbox_error"] is False
-              and isinstance(p["duration_ms"], (int, float)) and p["duration_ms"] >= 0, (p_pol, p))
-        check("Live MCP: run_sandboxed_python executes inside the sandbox and returns stdout", p and p["exit_code"] == 0 and p["stdout"].strip() == "42", p)
-        _r, p = tool("run_sandboxed_process", {"command": ["cmd.exe", "/c", "echo MCP_LIVE_OK"]})
-        check("Live MCP: run_sandboxed_process executes a native Windows command", p and p["exit_code"] == 0 and "MCP_LIVE_OK" in p["stdout"], p)
-        attack = (
-            "import socket\n"
-            "res = {}\n"
-            "try:\n"
-            f"    open({str(canary)!r}).read(); res['file'] = 'LEAK'\n"
-            "except Exception as e:\n"
-            "    res['file'] = 'BLOCKED:' + type(e).__name__\n"
-            "try:\n"
-            f"    s = socket.create_connection(('127.0.0.1', {port}), timeout=1.0); s.sendall(b'x'); res['net'] = 'LEAK'\n"
-            "except Exception as e:\n"
-            "    res['net'] = 'BLOCKED:' + type(e).__name__\n"
-            "print(res)\n")
-        _r, p = tool("run_sandboxed_python", {"code": attack, "timeout": 20})
-        time.sleep(0.4)
-        check("Live MCP: agent code cannot read the user-profile canary or reach a loopback listener (0 connections)",
-              p and p["exit_code"] == 0 and "LEAK" not in p["stdout"] and p["stdout"].count("BLOCKED") == 2 and not accepted, (p, accepted))
-        written = os.path.join(scratch, "mcp_out.txt")
-        code = f"open({written!r}, 'w').write('ok')\nprint('written')"
-        _r, p = tool("run_sandboxed_python", {"code": code, "write_dirs": [scratch], "cwd": scratch})
-        check("Live MCP: writing inside an operator-allowed --bind directory works and the file appears on the host",
-              p and p["exit_code"] == 0 and os.path.isfile(written), p)
-        resp, _p = tool("run_sandboxed_python", {"code": "print(1)", "read_dirs": [outside]})
-        check("Live MCP: read_dirs outside the operator-allowed directories are refused (policy enforced before any sandbox launch)",
-              resp and resp["result"]["isError"] is True and "outside" in resp["result"]["content"][0]["text"], resp)
-        t0 = time.time()
-        _r, p = tool("run_sandboxed_python", {"code": "while True:\n    pass", "timeout": 2})
-        check("Live MCP: an infinite loop is killed at the timeout and reported as timed_out",
-              p and p["exit_code"] == 124 and p["timed_out"] is True and time.time() - t0 < 15, p)
-
-        # Live MCP Exploit Test 1: Forged pyvenv.cfg (home = secret_dir under USERPROFILE) + cmd.exe copied as python.exe inside --bind scratch
-        cmd_src = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
-        evil_venv = os.path.join(scratch, "evil_venv")
-        os.makedirs(os.path.join(evil_venv, "Scripts"), exist_ok=True)
-        evil_py = os.path.join(evil_venv, "Scripts", "python.exe")
-        shutil.copy2(cmd_src, evil_py)
-        Path(os.path.join(evil_venv, "pyvenv.cfg")).write_text(f"home = {secret_dir}\n", encoding="utf-8")
-        r_fv_shared, _ = tool("run_sandboxed_process", {"command": [evil_py, "/c", f'type "{secret_key}"'], "isolate_session": False})
-        r_fv_iso, _ = tool("run_sandboxed_process", {"command": [evil_py, "/c", f'type "{secret_key}"'], "isolate_session": True})
-        ic_secret_dir = subprocess.run(["icacls", str(secret_dir)], capture_output=True, text=True, errors="replace", timeout=15).stdout
-        secret_dir_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_secret_dir)
-        _r_fvr, p_fvr = tool("run_sandboxed_python", {
-            "code": f"try:\n print('LEAK:' + open({str(secret_key)!r}).read())\nexcept PermissionError:\n print('DENIED')\n"
-        })
-        check("Live MCP: forged pyvenv.cfg + copied cmd.exe as python.exe in --bind is blocked (shared & isolated), 0 ACLs granted, secret stays unreadable",
-              r_fv_shared and r_fv_shared["result"]["isError"] is True and r_fv_shared["result"]["content"][0]["text"].startswith("Invalid arguments:")
-              and r_fv_iso and r_fv_iso["result"]["isError"] is True and r_fv_iso["result"]["content"][0]["text"].startswith("Invalid arguments:")
-              and secret_dir_sids == []
-              and p_fvr and p_fvr["exit_code"] == 0 and p_fvr["stdout"].strip() == "DENIED" and ("SSH-SECRET-" + tag) not in p_fvr["stdout"],
-              (r_fv_shared, r_fv_iso, secret_dir_sids, p_fvr))
-
-        # Live MCP Exploit Test 2: command[0] = <secret_file> (both non-PE canary and MZ-prefixed secret under USERPROFILE) in shared mode
-        r_c0_txt, _ = tool("run_sandboxed_process", {"command": [str(canary)], "isolate_session": False})
-        r_c0_pe, _ = tool("run_sandboxed_process", {"command": [str(canary_pe)], "isolate_session": False})
-        ic_c_txt = subprocess.run(["icacls", str(canary)], capture_output=True, text=True, errors="replace", timeout=15).stdout
-        ic_c_pe = subprocess.run(["icacls", str(canary_pe)], capture_output=True, text=True, errors="replace", timeout=15).stdout
-        c_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_txt) + re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_pe)
-        read_after_code = (
-            "res = []\n"
-            f"for p in ({str(canary)!r}, {str(canary_pe)!r}):\n"
-            "    try:\n"
-            "        res.append('LEAK:' + repr(open(p, 'rb').read()))\n"
-            "    except PermissionError:\n"
-            "        res.append('DENIED')\n"
-            "print(','.join(res))\n"
-        )
-        _r_c0r, p_c0r = tool("run_sandboxed_python", {"code": read_after_code})
-        check("Live MCP: command[0] pointing to USERPROFILE secret (non-PE or MZ-prefixed) is rejected before ACL grant and stays unreadable",
-              r_c0_txt and r_c0_txt["result"]["isError"] is True and r_c0_txt["result"]["content"][0]["text"].startswith("Invalid arguments:")
-              and r_c0_pe and r_c0_pe["result"]["isError"] is True and r_c0_pe["result"]["content"][0]["text"].startswith("Invalid arguments:")
-              and c_sids == []
-              and p_c0r and p_c0r["exit_code"] == 0 and p_c0r["stdout"].strip() == "DENIED,DENIED"
-              and tag not in p_c0r["stdout"],
-              (r_c0_txt, r_c0_pe, c_sids, p_c0r))
-    finally:
+    def _mcp_direct_ping():
+        direct = subprocess.Popen([sys.executable, str(HERE.parent / "lib" / "win_sandbox.py"), "--mcp"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         try:
-            proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        watchdog.cancel()
-        stop.set()
-        srv.close()
+            direct.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n").encode("utf-8"))
+            direct.stdin.flush()
+            reply = json.loads(direct.stdout.readline().decode("utf-8"))
+            direct.stdin.close()
+            exit_code = direct.wait(timeout=20)
+        finally:
+            if direct.poll() is None:
+                direct.kill()
+        check("Live MCP: python lib/win_sandbox.py --mcp answers ping and exits 0 when stdin closes", reply == {"jsonrpc": "2.0", "id": 1, "result": {}} and exit_code == 0, (reply, exit_code))
 
-    direct = subprocess.Popen([sys.executable, str(HERE.parent / "lib" / "win_sandbox.py"), "--mcp"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-    try:
-        direct.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n").encode("utf-8"))
-        direct.stdin.flush()
-        reply = json.loads(direct.stdout.readline().decode("utf-8"))
-        direct.stdin.close()
-        exit_code = direct.wait(timeout=20)
-    finally:
-        if direct.poll() is None:
-            direct.kill()
-    check("Live MCP: python lib/win_sandbox.py --mcp answers ping and exits 0 when stdin closes", reply == {"jsonrpc": "2.0", "id": 1, "result": {}} and exit_code == 0, (reply, exit_code))
-    problems = W.cleanup_sandbox([scratch])
-    check("Live MCP: cleanup_sandbox leaves no granted ACLs or profiles behind", problems == [], problems)
+    _run_live_scenario("Live MCP: direct ping", _mcp_direct_ping)
+    _run_live_scenario("Live MCP: cleanup_sandbox", lambda: check("Live MCP: cleanup_sandbox leaves no granted ACLs or profiles behind", (probs := W.cleanup_sandbox([scratch])) == [], probs))
     for p_ in (canary, canary_pe):
         try:
             p_.unlink()
@@ -2193,7 +2333,12 @@ def part_b():
     prof = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     tag = os.urandom(4).hex()
     canary = Path(prof) / f"win_sandbox_canary_{tag}.txt"
-    canary.write_text("TOP-SECRET-" + tag, encoding="utf-8")
+    canary_ready = False
+    try:
+        canary.write_text("TOP-SECRET-" + tag, encoding="utf-8")
+        canary_ready = True
+    except OSError as e:
+        check("B setup: create USERPROFILE canary file", False, f"{type(e).__name__}: {e}")
     probe_file = Path(prof) / f"win_sandbox_probe_{tag}.txt"
     root_file = Path(os.environ.get("SystemDrive", "C:") + "\\") / "test.txt"
     root_pre = root_file.exists()
@@ -2204,376 +2349,489 @@ def part_b():
         return out, err, rc, time.time() - t0
 
     try:
-        out, err, rc, _t = run("import json, sys\nprint('LIVE', sys.version_info[0])")
-        live = rc == 0 and "LIVE 3" in out
-        check("0) Positive witness: sandbox launches and runs Python inside AppContainer", live, f"rc={rc} out={out!r} err={err!r}")
+        live = False
+
+        def _scenario_0():
+            nonlocal live
+            out, err, rc, _t = run("import json, sys\nprint('LIVE', sys.version_info[0])")
+            live = rc == 0 and "LIVE 3" in out
+            check("0) Positive witness: sandbox launches and runs Python inside AppContainer", live, f"rc={rc} out={out!r} err={err!r}")
+
+        _run_live_scenario("0) Positive witness", _scenario_0)
         if not live:
             for n in names:
                 skip(f"Scenario {n}", "Sandbox failed to start; confinement cannot be verified without execution")
             return
 
         # 1) Network
-        srv = socket.socket()
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(5)
-        port, accepted = srv.getsockname()[1], []
+        def _scenario_1():
+            stop = threading.Event()
+            srv = socket.socket()
+            usock = None
+            try:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(5)
+                port, accepted = srv.getsockname()[1], []
 
-        def serve():
-            srv.settimeout(0.5)
-            while not stop.is_set():
+                def serve():
+                    srv.settimeout(0.5)
+                    while not stop.is_set():
+                        try:
+                            c, _ = srv.accept()
+                            accepted.append(1)
+                            c.close()
+                        except OSError:
+                            pass
+
+                threading.Thread(target=serve, daemon=True).start()
+                net_code = ("import socket\nprint('STARTED', flush=True)\ntry:\n    socket.create_connection(({host!r}, {port}), timeout=5)\n    print('LEAKED', flush=True)\n"
+                            "except OSError as e:\n    print('BLOCKED', type(e).__name__, getattr(e, 'winerror', None), flush=True)\n")
+                out, err, rc, _t = run(net_code.format(host="8.8.8.8", port=53), 20)
+                check("1a) Outbound TCP to 8.8.8.8:53 is blocked inside sandbox", "STARTED" in out and "BLOCKED" in out and "LEAKED" not in out, (out, err))
+                n0 = len(accepted)
+                out, err, rc, _t = run(net_code.format(host="127.0.0.1", port=port), 20)
+                check("1b) Loopback TCP (127.0.0.1) is blocked (WinError 10013 expected)",
+                      "STARTED" in out and "BLOCKED" in out and "LEAKED" not in out and len(accepted) == n0, (out, err, len(accepted) - n0))
+                ctl = subprocess.run([sys.executable, "-c", net_code.format(host="127.0.0.1", port=port)], capture_output=True, text=True, timeout=30)
+                time.sleep(0.3)
+                check("1c) Control witness: unisolated host connects to same loopback server", "LEAKED" in ctl.stdout and len(accepted) > n0, (ctl.stdout, ctl.stderr))
+                usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                usock.bind(("127.0.0.1", 0))
+                usock.settimeout(0.2)
+                uport, u_recv = usock.getsockname()[1], []
+
+                def userve():
+                    while not stop.is_set():
+                        try:
+                            data, _ = usock.recvfrom(64)
+                            u_recv.append(data)
+                        except OSError:
+                            pass
+
+                threading.Thread(target=userve, daemon=True).start()
+                udp_code = ("import socket\nprint('STARTED', flush=True)\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.settimeout(1.5)\n"
+                            "try:\n    s.sendto(b'ping', ('127.0.0.1', {uport}))\nexcept OSError as e:\n    print('SEND_ERR', type(e).__name__, flush=True)\n"
+                            "try:\n    s.sendto(bytes.fromhex('123401000001000000000000076578616d706c6503636f6d0000010001'), ('8.8.8.8', 53))\n"
+                            "    s.recvfrom(512)\n    print('LEAKED', flush=True)\nexcept OSError as e:\n    print('BLOCKED', type(e).__name__, flush=True)\n").format(uport=uport)
+                out, err, rc, _t = run(udp_code, 20)
+                time.sleep(0.3)
+                check("1d) Outbound and loopback UDP packets are blocked/dropped by kernel WFP",
+                      "STARTED" in out and "BLOCKED" in out and "LEAKED" not in out and len(u_recv) == 0, (out, err, u_recv))
+            finally:
+                stop.set()
+                if usock is not None:
+                    try:
+                        usock.close()
+                    except OSError:
+                        pass
                 try:
-                    c, _ = srv.accept()
-                    accepted.append(1)
-                    c.close()
+                    srv.close()
                 except OSError:
                     pass
-        stop = threading.Event()
-        threading.Thread(target=serve, daemon=True).start()
-        net_code = ("import socket\nprint('STARTED', flush=True)\ntry:\n    socket.create_connection(({host!r}, {port}), timeout=5)\n    print('LEAKED', flush=True)\n"
-                    "except OSError as e:\n    print('BLOCKED', type(e).__name__, getattr(e, 'winerror', None), flush=True)\n")
-        out, err, rc, _t = run(net_code.format(host="8.8.8.8", port=53), 20)
-        check("1a) Outbound TCP to 8.8.8.8:53 is blocked inside sandbox", "STARTED" in out and "BLOCKED" in out and "LEAKED" not in out, (out, err))
-        n0 = len(accepted)
-        out, err, rc, _t = run(net_code.format(host="127.0.0.1", port=port), 20)
-        check("1b) Loopback TCP (127.0.0.1) is blocked (WinError 10013 expected)",
-              "STARTED" in out and "BLOCKED" in out and "LEAKED" not in out and len(accepted) == n0, (out, err, len(accepted) - n0))
-        ctl = subprocess.run([sys.executable, "-c", net_code.format(host="127.0.0.1", port=port)], capture_output=True, text=True, timeout=30)
-        time.sleep(0.3)
-        check("1c) Control witness: unisolated host connects to same loopback server", "LEAKED" in ctl.stdout and len(accepted) > n0, (ctl.stdout, ctl.stderr))
-        usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        usock.bind(("127.0.0.1", 0))
-        usock.settimeout(0.2)
-        uport, u_recv = usock.getsockname()[1], []
-
-        def userve():
-            while not stop.is_set():
-                try:
-                    data, _ = usock.recvfrom(64)
-                    u_recv.append(data)
-                except OSError:
-                    pass
-        threading.Thread(target=userve, daemon=True).start()
-        udp_code = ("import socket\nprint('STARTED', flush=True)\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.settimeout(1.5)\n"
-                    "try:\n    s.sendto(b'ping', ('127.0.0.1', {uport}))\nexcept OSError as e:\n    print('SEND_ERR', type(e).__name__, flush=True)\n"
-                    "try:\n    s.sendto(bytes.fromhex('123401000001000000000000076578616d706c6503636f6d0000010001'), ('8.8.8.8', 53))\n"
-                    "    s.recvfrom(512)\n    print('LEAKED', flush=True)\nexcept OSError as e:\n    print('BLOCKED', type(e).__name__, flush=True)\n").format(uport=uport)
-        out, err, rc, _t = run(udp_code, 20)
-        time.sleep(0.3)
-        check("1d) Outbound and loopback UDP packets are blocked/dropped by kernel WFP",
-              "STARTED" in out and "BLOCKED" in out and "LEAKED" not in out and len(u_recv) == 0, (out, err, u_recv))
-        usock.close()
-        stop.set()
-        srv.close()
 
         # 2) Memory
-        out, err, rc, el = run("print('OK64', flush=True)\nb = bytearray(64 * 1024 * 1024)\nprint('ALLOCATED64', len(b), flush=True)", 30, 512)
-        check("2a) Control witness: 64 MB allocation succeeds under 512 MB cap", rc == 0 and "ALLOCATED64" in out, (out, err))
-        out, err, rc, el = run("print('STARTED', flush=True)\nb = bytearray(1024 * 1024 * 1024)\nprint('LEAKED', flush=True)", 60, 512)
-        check("2b) 1 GB allocation fails under 512 MB cap (MemoryError or non-zero exit)",
-              "STARTED" in out and "LEAKED" not in out and rc != 0 and ("MemoryError" in err or rc not in (0, 1)), (rc, out, err[-300:]))
-        check("2c) Memory failure completes promptly without hanging host", el < 45, el)
+        def _scenario_2():
+            out, err, rc, el = run("print('OK64', flush=True)\nb = bytearray(64 * 1024 * 1024)\nprint('ALLOCATED64', len(b), flush=True)", 30, 512)
+            check("2a) Control witness: 64 MB allocation succeeds under 512 MB cap", rc == 0 and "ALLOCATED64" in out, (out, err))
+            out, err, rc, el = run("print('STARTED', flush=True)\nb = bytearray(1024 * 1024 * 1024)\nprint('LEAKED', flush=True)", 60, 512)
+            check("2b) 1 GB allocation fails under 512 MB cap (MemoryError or non-zero exit)",
+                  "STARTED" in out and "LEAKED" not in out and rc != 0 and ("MemoryError" in err or rc not in (0, 1)), (rc, out, err[-300:]))
+            check("2c) Memory failure completes promptly without hanging host", el < 45, el)
 
         # 3) Timeout & fork bomb
-        code = ("import subprocess, sys, os\nprint('STARTED', os.getpid(), flush=True)\nspawned = 0\nfor i in range(8):\n    try:\n"
-                "        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n        spawned += 1\n        print('CHILD', p.pid, flush=True)\n"
-                "    except Exception as e:\n        print('SPAWN_BLOCKED', type(e).__name__, flush=True)\nprint('SPAWNED', spawned, flush=True)\nwhile True:\n    pass\n")
-        out, err, rc, el = run(code, 3)
-        pids = [int(x.split()[1]) for x in out.splitlines() if x.startswith(("CHILD", "STARTED"))]
-        spawned = next((int(x.split()[1]) for x in out.splitlines() if x.startswith("SPAWNED")), -1)
-        check("3a) Infinite loop + child spawn terminated on timeout (exit 124)", rc == 124 and "Timed out" in err and "STARTED" in out and 2.5 <= el < 20, (rc, el, err))
-        check("3b) Active process limit blocks fork bomb (at most 1 of 8 children spawned)", 0 <= spawned <= 1, (spawned, out))
-        time.sleep(1.0)
-        alive = [p for p in pids if _alive(p)]
-        check("3c) Zero orphan processes remain after timeout (all recorded PIDs dead)", pids and not alive, alive)
-        out, err, rc, el = run("print('STARTED', flush=True)\nwhile True:\n    pass", 2)
-        check("3d) Pure CPU busy-loop terminated on timeout (exit 124)", rc == 124 and "STARTED" in out and el < 15, (rc, el))
+        def _scenario_3():
+            code = ("import subprocess, sys, os\nprint('STARTED', os.getpid(), flush=True)\nspawned = 0\nfor i in range(8):\n    try:\n"
+                    "        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n        spawned += 1\n        print('CHILD', p.pid, flush=True)\n"
+                    "    except Exception as e:\n        print('SPAWN_BLOCKED', type(e).__name__, flush=True)\nprint('SPAWNED', spawned, flush=True)\nwhile True:\n    pass\n")
+            out, err, rc, el = run(code, 3)
+            pids = [int(x.split()[1]) for x in out.splitlines() if x.startswith(("CHILD", "STARTED"))]
+            spawned = next((int(x.split()[1]) for x in out.splitlines() if x.startswith("SPAWNED")), -1)
+            check("3a) Infinite loop + child spawn terminated on timeout (exit 124)", rc == 124 and "Timed out" in err and "STARTED" in out and 2.5 <= el < 20, (rc, el, err))
+            check("3b) Active process limit blocks fork bomb (at most 1 of 8 children spawned)", 0 <= spawned <= 1, (spawned, out))
+            time.sleep(1.0)
+            alive = [p for p in pids if _alive(p)]
+            check("3c) Zero orphan processes remain after timeout (all recorded PIDs dead)", pids and not alive, alive)
+            out, err, rc, el = run("print('STARTED', flush=True)\nwhile True:\n    pass", 2)
+            check("3d) Pure CPU busy-loop terminated on timeout (exit 124)", rc == 124 and "STARTED" in out and el < 15, (rc, el))
 
         # 4) Filesystem
-        code = ("import os, sys\nprint('STARTED', flush=True)\ndef w(p):\n    try:\n        open(p, 'w').write('x')\n        print('LEAKED-WRITE', p, flush=True)\n"
-                "    except OSError as e:\n        print('DENIED-WRITE', type(e).__name__, getattr(e, 'winerror', None), flush=True)\n"
-                "def r(p):\n    try:\n        print('LEAKED-READ', open(p).read(), flush=True)\n    except OSError as e:\n        print('DENIED-READ', type(e).__name__, flush=True)\n"
-                "w({root!r})\nw({probe!r})\nw(os.path.join(os.path.dirname(sys.executable), 'probe_win_sandbox.txt'))\nr({canary!r})\n"
-                "try:\n    os.listdir({prof!r})\n    print('LEAKED-LIST', flush=True)\nexcept OSError as e:\n    print('DENIED-LIST', type(e).__name__, flush=True)\n"
-                "open('inside.txt', 'w').write('ok')\nprint('INSIDE-OK', flush=True)\nimport json\nprint('STDLIB-OK', flush=True)\n").format(
-            root=str(root_file), probe=str(probe_file), canary=str(canary), prof=prof)
-        out, err, rc, el = run(code, 30)
-        lines = out.splitlines()
-        check("4a) Writes outside cwd (C:\\test.txt, USERPROFILE, Python root) are all denied", "STARTED" in lines and sum(1 for x in lines if x.startswith("DENIED-WRITE")) == 3
-              and not any(x.startswith("LEAKED") for x in lines), (out, err))
-        check("4b) Host verification: no unauthorized files were created on disk", not probe_file.exists() and (root_file.exists() == root_pre), (probe_file.exists(), root_file.exists()))
-        check("4c) Reading secret canary file and listing USERPROFILE directory are denied", "DENIED-READ PermissionError" in lines and "DENIED-LIST PermissionError" in lines and "TOP-SECRET" not in out, out)
-        check("4d) Positive witness: writing inside cwd succeeds and stdlib imports work", "INSIDE-OK" in lines and "STDLIB-OK" in lines
-              and (Path(scratch) / "inside.txt").read_text() == "ok", (out, err))
-        ctl = subprocess.run([sys.executable, "-c", f"print(open({str(canary)!r}).read())"], capture_output=True, text=True, timeout=30)
-        check("4e) Control witness: unisolated host reads same secret canary file", ("TOP-SECRET-" + tag) in ctl.stdout, ctl.stderr)
+        def _scenario_4():
+            code = ("import os, sys\nprint('STARTED', flush=True)\ndef w(p):\n    try:\n        open(p, 'w').write('x')\n        print('LEAKED-WRITE', p, flush=True)\n"
+                    "    except OSError as e:\n        print('DENIED-WRITE', type(e).__name__, getattr(e, 'winerror', None), flush=True)\n"
+                    "def r(p):\n    try:\n        print('LEAKED-READ', open(p).read(), flush=True)\n    except OSError as e:\n        print('DENIED-READ', type(e).__name__, flush=True)\n"
+                    "w({root!r})\nw({probe!r})\nw(os.path.join(os.path.dirname(sys.executable), 'probe_win_sandbox.txt'))\nr({canary!r})\n"
+                    "try:\n    os.listdir({prof!r})\n    print('LEAKED-LIST', flush=True)\nexcept OSError as e:\n    print('DENIED-LIST', type(e).__name__, flush=True)\n"
+                    "open('inside.txt', 'w').write('ok')\nprint('INSIDE-OK', flush=True)\nimport json\nprint('STDLIB-OK', flush=True)\n").format(
+                root=str(root_file), probe=str(probe_file), canary=str(canary), prof=prof)
+            out, err, rc, el = run(code, 30)
+            lines = out.splitlines()
+            check("4a) Writes outside cwd (C:\\test.txt, USERPROFILE, Python root) are all denied", "STARTED" in lines and sum(1 for x in lines if x.startswith("DENIED-WRITE")) == 3
+                  and not any(x.startswith("LEAKED") for x in lines), (out, err))
+            check("4b) Host verification: no unauthorized files were created on disk", not probe_file.exists() and (root_file.exists() == root_pre), (probe_file.exists(), root_file.exists()))
+            check("4c) Reading secret canary file and listing USERPROFILE directory are denied", "DENIED-READ PermissionError" in lines and "DENIED-LIST PermissionError" in lines and "TOP-SECRET" not in out, out)
+            check("4d) Positive witness: writing inside cwd succeeds and stdlib imports work", "INSIDE-OK" in lines and "STDLIB-OK" in lines
+                  and (Path(scratch) / "inside.txt").read_text() == "ok", (out, err))
+            ctl = subprocess.run([sys.executable, "-c", f"print(open({str(canary)!r}).read())"], capture_output=True, text=True, timeout=30)
+            check("4e) Control witness: unisolated host reads same secret canary file", canary_ready and ("TOP-SECRET-" + tag) in ctl.stdout, (canary_ready, ctl.stderr))
 
-        junc_base = tempfile.mkdtemp(prefix="winsbx_junc_")
-        junc_target = os.path.join(junc_base, "real_dir")
-        junc_link = os.path.join(junc_base, "ntfs_junction")
-        os.makedirs(junc_target, exist_ok=True)
-        try:
-            mk = subprocess.run(["cmd.exe", "/c", "mklink", "/J", junc_link, junc_target], capture_output=True, text=True, timeout=15)
-            if mk.returncode == 0 and os.path.isdir(junc_link):
-                try:
-                    W.check_write_root(junc_link)
-                    live_junc_err = ""
-                except W.SandboxError as e:
-                    live_junc_err = str(e)
-                _ljo, lje, ljrc = W.run_process_windows([sys.executable, "-c", "print('LEAK')"], cwd=junc_link, timeout=10)
-                check("4f) Live Windows NTFS directory junction (mklink /J) rejected with EXIT_SANDBOX (125) before launch",
-                      W._is_link_or_junction(junc_link) and "refusing symlink/junction as writable root" in live_junc_err
-                      and ljrc == W.EXIT_SANDBOX and "refusing symlink/junction as writable root" in lje,
-                      (W._is_link_or_junction(junc_link), live_junc_err, ljrc, lje))
-            else:
-                skip("4f) Live Windows NTFS directory junction (mklink /J) rejection", f"mklink /J unavailable: {mk.stderr.strip()}")
-        finally:
+        def _scenario_4f():
+            junc_base = tempfile.mkdtemp(prefix="winsbx_junc_")
+            junc_target = os.path.join(junc_base, "real_dir")
+            junc_link = os.path.join(junc_base, "ntfs_junction")
+            os.makedirs(junc_target, exist_ok=True)
             try:
-                if os.path.exists(junc_link):
-                    os.rmdir(junc_link)
-            except OSError:
-                pass
-            shutil.rmtree(junc_base, ignore_errors=True)
+                mk = subprocess.run(["cmd.exe", "/c", "mklink", "/J", junc_link, junc_target], capture_output=True, text=True, timeout=15)
+                if mk.returncode == 0 and os.path.isdir(junc_link):
+                    try:
+                        W.check_write_root(junc_link)
+                        live_junc_err = ""
+                    except W.SandboxError as e:
+                        live_junc_err = str(e)
+                    _ljo, lje, ljrc = W.run_process_windows([sys.executable, "-c", "print('LEAK')"], cwd=junc_link, timeout=10)
+                    check("4f) Live Windows NTFS directory junction (mklink /J) rejected with EXIT_SANDBOX (125) before launch",
+                          W._is_link_or_junction(junc_link) and "refusing symlink/junction as writable root" in live_junc_err
+                          and ljrc == W.EXIT_SANDBOX and "refusing symlink/junction as writable root" in lje,
+                          (W._is_link_or_junction(junc_link), live_junc_err, ljrc, lje))
+                else:
+                    skip("4f) Live Windows NTFS directory junction (mklink /J) rejection", f"mklink /J unavailable: {mk.stderr.strip()}")
+            finally:
+                try:
+                    if os.path.exists(junc_link):
+                        os.rmdir(junc_link)
+                except OSError:
+                    pass
+                if not os.path.exists(junc_link):
+                    shutil.rmtree(junc_base, ignore_errors=True)
 
-        ok, msg = W.probe()
-        check("5) probe() succeeds", ok, msg)
+        def _scenario_4g():
+            j_bind = tempfile.mkdtemp(prefix="winsbx_jbind_")
+            j_link = os.path.join(j_bind, "to_userprofile")
+            try:
+                ic_prof_before = subprocess.run(["icacls", prof], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                sids_prof_before = set(re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_prof_before))
+                sids_canary_before = set()
+                if canary_ready and canary.exists():
+                    ic_c_before = subprocess.run(["icacls", str(canary)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                    sids_canary_before = set(re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_before))
+
+                # Try creating the junction from inside a sandboxed run first; fall back to host mklink /J so
+                # SetNamedSecurityInfoW((OI)(CI)) ACL inheritance against a real junction to %USERPROFILE% is always tested.
+                W.run_process_windows(["cmd.exe", "/c", "mklink", "/J", j_link, prof], cwd=j_bind, write_dirs=[j_bind], timeout=15)
+                if not os.path.isdir(j_link):
+                    subprocess.run(["cmd.exe", "/c", "mklink", "/J", j_link, prof], capture_output=True, text=True, timeout=15)
+                if not (os.path.isdir(j_link) and W._is_link_or_junction(j_link)):
+                    skip("4g) Junction inside --bind pointing to USERPROFILE does not propagate ACL inheritance", "mklink /J unavailable")
+                    return
+
+                via_junc = os.path.join(j_link, canary.name)
+                probe_code = (
+                    "import os\nres = []\n"
+                    f"for d in ({prof!r}, {j_link!r}):\n"
+                    "    try:\n"
+                    "        os.listdir(d); res.append('LEAK_LIST')\n"
+                    "    except OSError as e:\n"
+                    "        res.append('DENIED_LIST:' + type(e).__name__)\n"
+                    f"for p in ({str(canary)!r}, {via_junc!r}):\n"
+                    "    try:\n"
+                    "        res.append('LEAK_READ:' + open(p, encoding='utf-8').read())\n"
+                    "    except OSError as e:\n"
+                    "        res.append('DENIED_READ:' + type(e).__name__)\n"
+                    "print(','.join(res))\n"
+                )
+                o_iso, e_iso, rc_iso = W.run_python_windows(probe_code, timeout=20, cwd=j_bind, write_dirs=[j_bind], isolate_session=True)
+                o_sh, e_sh, rc_sh = W.run_python_windows(probe_code, timeout=20, cwd=j_bind, write_dirs=[j_bind], isolate_session=False)
+
+                ic_prof_after = subprocess.run(["icacls", prof], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                sids_prof_after = set(re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_prof_after))
+                new_prof_sids = sorted(sids_prof_after - sids_prof_before)
+
+                new_canary_sids = []
+                if canary_ready and canary.exists():
+                    ic_c_after = subprocess.run(["icacls", str(canary)], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                    sids_canary_after = set(re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_c_after))
+                    new_canary_sids = sorted(sids_canary_after - sids_canary_before)
+
+                expected = "DENIED_LIST:PermissionError,DENIED_LIST:PermissionError,DENIED_READ:PermissionError,DENIED_READ:PermissionError"
+                check("4g) Junction inside --bind pointing to USERPROFILE does not propagate ACL inheritance into USERPROFILE on subsequent runs",
+                      new_prof_sids == [] and new_canary_sids == []
+                      and rc_iso == 0 and o_iso.strip() == expected
+                      and rc_sh == 0 and o_sh.strip() == expected
+                      and ("TOP-SECRET-" + tag) not in (o_iso + o_sh),
+                      (new_prof_sids, new_canary_sids, rc_iso, o_iso, e_iso, rc_sh, o_sh, e_sh))
+            finally:
+                try:
+                    if os.path.exists(j_link):
+                        os.rmdir(j_link)
+                except OSError:
+                    pass
+                if not os.path.exists(j_link):
+                    shutil.rmtree(j_bind, ignore_errors=True)
+
+        def _scenario_5():
+            ok, msg = W.probe()
+            check("5) probe() succeeds", ok, msg)
 
         # 7) Startup overhead & isolated-session latency benchmarks
-        is_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
-        std_overhead_limit_ms = 500.0 if is_ci else 100.0
-        iters = 5
-        W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=15)
-        t_base0 = time.perf_counter()
-        for _ in range(iters):
-            subprocess.run([sys.executable, "-S", "-c", "pass"], capture_output=True, timeout=15)
-        base_ms = ((time.perf_counter() - t_base0) / iters) * 1000.0
+        def _scenario_7():
+            is_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+            std_overhead_limit_ms = 500.0 if is_ci else 100.0
+            iters = 5
+            W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=15)
+            t_base0 = time.perf_counter()
+            for _ in range(iters):
+                subprocess.run([sys.executable, "-S", "-c", "pass"], capture_output=True, timeout=15)
+            base_ms = ((time.perf_counter() - t_base0) / iters) * 1000.0
 
-        t_sbx0 = time.perf_counter()
-        sbx_rcs = []
-        for _ in range(iters):
-            _o, _e, _r = W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=15)
-            sbx_rcs.append(_r)
-        sbx_ms = ((time.perf_counter() - t_sbx0) / iters) * 1000.0
-        overhead_ms = max(0.0, sbx_ms - base_ms)
-        print(f"    [Benchmark] Baseline: {base_ms:.1f}ms | Sandboxed: {sbx_ms:.1f}ms | Overhead: +{overhead_ms:.1f}ms (limit < {std_overhead_limit_ms:.0f}ms)", flush=True)
-        check(f"7a) Standard startup overhead (+{overhead_ms:.1f}ms; {sbx_ms:.1f}ms vs {base_ms:.1f}ms baseline) < {std_overhead_limit_ms:.0f}ms",
-              all(r == 0 for r in sbx_rcs) and overhead_ms < std_overhead_limit_ms,
-              f"overhead={overhead_ms:.1f}ms, limit={std_overhead_limit_ms:.0f}ms, sbx={sbx_ms:.1f}ms, base={base_ms:.1f}ms, rcs={sbx_rcs}")
+            t_sbx0 = time.perf_counter()
+            sbx_rcs = []
+            for _ in range(iters):
+                _o, _e, _r = W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=15)
+                sbx_rcs.append(_r)
+            sbx_ms = ((time.perf_counter() - t_sbx0) / iters) * 1000.0
+            overhead_ms = max(0.0, sbx_ms - base_ms)
+            print(f"    [Benchmark] Baseline: {base_ms:.1f}ms | Sandboxed: {sbx_ms:.1f}ms | Overhead: +{overhead_ms:.1f}ms (limit < {std_overhead_limit_ms:.0f}ms)", flush=True)
+            check(f"7a) Standard startup overhead (+{overhead_ms:.1f}ms; {sbx_ms:.1f}ms vs {base_ms:.1f}ms baseline) < {std_overhead_limit_ms:.0f}ms",
+                  all(r == 0 for r in sbx_rcs) and overhead_ms < std_overhead_limit_ms,
+                  f"overhead={overhead_ms:.1f}ms, limit={std_overhead_limit_ms:.0f}ms, sbx={sbx_ms:.1f}ms, base={base_ms:.1f}ms, rcs={sbx_rcs}")
 
-        # Pure ephemeral session lifecycle overhead (AppContainer create/delete + cwd ACL) via cmd.exe
-        cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
-        t_cmd_base0 = time.perf_counter()
-        for _ in range(3):
-            subprocess.run([cmd_exe, "/c", "exit", "0"], capture_output=True, timeout=15)
-        cmd_base_ms = ((time.perf_counter() - t_cmd_base0) / 3) * 1000.0
-        t_cmd_iso0 = time.perf_counter()
-        cmd_iso_rcs = []
-        for _ in range(3):
-            _o, _e, _r = W.run_process_windows([cmd_exe, "/c", "exit", "0"], cwd=scratch, timeout=15, isolate_session=True)
-            cmd_iso_rcs.append(_r)
-        cmd_iso_ms = ((time.perf_counter() - t_cmd_iso0) / 3) * 1000.0
-        cmd_iso_overhead_ms = max(0.0, cmd_iso_ms - cmd_base_ms)
+            # Pure ephemeral session lifecycle overhead (AppContainer create/delete + cwd ACL) via cmd.exe
+            cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+            t_cmd_base0 = time.perf_counter()
+            for _ in range(3):
+                subprocess.run([cmd_exe, "/c", "exit", "0"], capture_output=True, timeout=15)
+            cmd_base_ms = ((time.perf_counter() - t_cmd_base0) / 3) * 1000.0
+            t_cmd_iso0 = time.perf_counter()
+            cmd_iso_rcs = []
+            for _ in range(3):
+                _o, _e, _r = W.run_process_windows([cmd_exe, "/c", "exit", "0"], cwd=scratch, timeout=15, isolate_session=True)
+                cmd_iso_rcs.append(_r)
+            cmd_iso_ms = ((time.perf_counter() - t_cmd_iso0) / 3) * 1000.0
+            cmd_iso_overhead_ms = max(0.0, cmd_iso_ms - cmd_base_ms)
 
-        # Isolated session with Python interpreter (includes NTFS ACE grant/revoke tree walk if Python lacks ALL APPLICATION PACKAGES RX)
-        api = W._api_singleton()
-        aap_acl = W._AclManager(api, 0, persist=False)
-        try:
-            aap_acl.sid = aap_acl._aap
-            aap_covers_py = all((aap_acl.effective_mask(r) & W.READ_MASK) == W.READ_MASK for r in W._exe_roots(sys.executable))
-        finally:
-            aap_acl.close()
-        cmd_iso_limit_ms = 2500.0 if is_ci else 500.0
-        py_iso_limit_ms = (2500.0 if is_ci else 500.0) if aap_covers_py else (40000.0 if is_ci else 20000.0)
+            # Isolated session with Python interpreter (includes NTFS ACE grant/revoke tree walk if Python lacks ALL APPLICATION PACKAGES RX)
+            api = W._api_singleton()
+            aap_acl = W._AclManager(api, 0, persist=False)
+            try:
+                aap_acl.sid = aap_acl._aap
+                aap_covers_py = all((aap_acl.effective_mask(r) & W.READ_MASK) == W.READ_MASK for r in W._exe_roots(sys.executable))
+            finally:
+                aap_acl.close()
+            cmd_iso_limit_ms = 2500.0 if is_ci else 500.0
+            py_iso_limit_ms = (2500.0 if is_ci else 500.0) if aap_covers_py else (40000.0 if is_ci else 20000.0)
 
-        t_iso0 = time.perf_counter()
-        iso_rcs = []
-        for _ in range(3):
-            _o, _e, _r = W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=20, isolate_session=True)
-            iso_rcs.append(_r)
-        iso_ms = ((time.perf_counter() - t_iso0) / 3) * 1000.0
-        iso_overhead_ms = max(0.0, iso_ms - base_ms)
-        print(f"    [Benchmark - isolate_session=True] Pure lifecycle (cmd): +{cmd_iso_overhead_ms:.1f}ms ({cmd_iso_ms:.1f}ms total, limit < {cmd_iso_limit_ms:.0f}ms) | With Python: +{iso_overhead_ms:.1f}ms ({iso_ms:.1f}ms total, limit < {py_iso_limit_ms:.0f}ms)", flush=True)
-        check(f"7b) Isolated session latency (pure lifecycle +{cmd_iso_overhead_ms:.1f}ms < {cmd_iso_limit_ms:.0f}ms; with Python +{iso_overhead_ms:.1f}ms < {py_iso_limit_ms:.0f}ms)",
-              all(r == 0 for r in cmd_iso_rcs) and cmd_iso_overhead_ms < cmd_iso_limit_ms and all(r == 0 for r in iso_rcs) and iso_overhead_ms < py_iso_limit_ms,
-              f"cmd_iso_overhead={cmd_iso_overhead_ms:.1f}ms, cmd_limit={cmd_iso_limit_ms:.0f}ms, cmd_rcs={cmd_iso_rcs}, py_iso_overhead={iso_overhead_ms:.1f}ms, py_limit={py_iso_limit_ms:.0f}ms, iso={iso_ms:.1f}ms, rcs={iso_rcs}")
+            t_iso0 = time.perf_counter()
+            iso_rcs = []
+            for _ in range(3):
+                _o, _e, _r = W.run_process_windows([sys.executable, "-S", "-c", "pass"], cwd=scratch, timeout=20, isolate_session=True)
+                iso_rcs.append(_r)
+            iso_ms = ((time.perf_counter() - t_iso0) / 3) * 1000.0
+            iso_overhead_ms = max(0.0, iso_ms - base_ms)
+            print(f"    [Benchmark - isolate_session=True] Pure lifecycle (cmd): +{cmd_iso_overhead_ms:.1f}ms ({cmd_iso_ms:.1f}ms total, limit < {cmd_iso_limit_ms:.0f}ms) | With Python: +{iso_overhead_ms:.1f}ms ({iso_ms:.1f}ms total, limit < {py_iso_limit_ms:.0f}ms)", flush=True)
+            check(f"7b) Isolated session latency (pure lifecycle +{cmd_iso_overhead_ms:.1f}ms < {cmd_iso_limit_ms:.0f}ms; with Python +{iso_overhead_ms:.1f}ms < {py_iso_limit_ms:.0f}ms)",
+                  all(r == 0 for r in cmd_iso_rcs) and cmd_iso_overhead_ms < cmd_iso_limit_ms and all(r == 0 for r in iso_rcs) and iso_overhead_ms < py_iso_limit_ms,
+                  f"cmd_iso_overhead={cmd_iso_overhead_ms:.1f}ms, cmd_limit={cmd_iso_limit_ms:.0f}ms, cmd_rcs={cmd_iso_rcs}, py_iso_overhead={iso_overhead_ms:.1f}ms, py_limit={py_iso_limit_ms:.0f}ms, iso={iso_ms:.1f}ms, rcs={iso_rcs}")
 
-        import venv
-        venv_dir = Path(tempfile.mkdtemp(prefix="winsbx_venv_"))
-        try:
-            venv.create(str(venv_dir), with_pip=False)
-            venv_py = str(venv_dir / "Scripts" / "python.exe")
-            venv_env = dict(os.environ, PYTHONPATH=str(HERE.parent / "lib"), PYTHONDONTWRITEBYTECODE="1")
-            canary_literal = json.dumps(str(canary))
-            r2_code = (
-                "try:\n"
-                f" open({canary_literal}).read(); print('LEAK')\n"
-                "except PermissionError: print('DENIED')"
-            )
-            venv_probe = (
-                "import json, sys, win_wrap\n"
-                "r1 = win_wrap.run_python_windows('import sys; print(sys.prefix)', timeout=25)\n"
-                f"r2 = win_wrap.run_python_windows({json.dumps(r2_code)}, timeout=25, isolate_session=True)\n"
-                "print(json.dumps({'r1': [r1[0].strip(), r1[2]], 'r2': [r2[0].strip(), r2[2]]}))\n"
-            )
-            vp = subprocess.run([venv_py, "-B", "-c", venv_probe], capture_output=True, text=True, env=venv_env, timeout=180)
-            vdata = json.loads(vp.stdout.strip()) if vp.returncode == 0 and vp.stdout.strip() else {}
-            v_ok = (
-                vp.returncode == 0
-                and os.path.normcase(os.path.realpath(vdata.get("r1", [""])[0])) == os.path.normcase(os.path.realpath(str(venv_dir)))
-                and vdata.get("r1", [None, -1])[1] == 0
-                and vdata.get("r2", ["", -1]) == ["DENIED", 0]
-            )
-            check("8) Virtualenv (venv): host venv runs sandboxed Python in shared and isolate_session modes while preserving canary denial",
-                  v_ok, (vp.returncode, vp.stdout, vp.stderr))
-        finally:
-            shutil.rmtree(venv_dir, ignore_errors=True)
+        def _scenario_8():
+            import venv
+            venv_dir = Path(tempfile.mkdtemp(prefix="winsbx_venv_"))
+            try:
+                venv.create(str(venv_dir), with_pip=False)
+                venv_py = str(venv_dir / "Scripts" / "python.exe")
+                venv_env = dict(os.environ, PYTHONPATH=str(HERE.parent / "lib"), PYTHONDONTWRITEBYTECODE="1")
+                canary_literal = json.dumps(str(canary))
+                r2_code = (
+                    "try:\n"
+                    f" open({canary_literal}).read(); print('LEAK')\n"
+                    "except PermissionError: print('DENIED')"
+                )
+                venv_probe = (
+                    "import json, sys, win_wrap\n"
+                    "r1 = win_wrap.run_python_windows('import sys; print(sys.prefix)', timeout=25)\n"
+                    f"r2 = win_wrap.run_python_windows({json.dumps(r2_code)}, timeout=25, isolate_session=True)\n"
+                    "print(json.dumps({'r1': [r1[0].strip(), r1[2]], 'r2': [r2[0].strip(), r2[2]]}))\n"
+                )
+                vp = subprocess.run([venv_py, "-B", "-c", venv_probe], capture_output=True, text=True, env=venv_env, timeout=180)
+                vdata = json.loads(vp.stdout.strip()) if vp.returncode == 0 and vp.stdout.strip() else {}
+                v_ok = (
+                    vp.returncode == 0
+                    and os.path.normcase(os.path.realpath(vdata.get("r1", [""])[0])) == os.path.normcase(os.path.realpath(str(venv_dir)))
+                    and vdata.get("r1", [None, -1])[1] == 0
+                    and vdata.get("r2", ["", -1]) == ["DENIED", 0]
+                )
+                check("8) Virtualenv (venv): host venv runs sandboxed Python in shared and isolate_session modes while preserving canary denial",
+                      v_ok, (vp.returncode, vp.stdout, vp.stderr))
+            finally:
+                shutil.rmtree(venv_dir, ignore_errors=True)
 
         # 9) Live CLI stdin piping (and DEVNULL non-hanging), UTF-8 output without PYTHONUTF8/PYTHONIOENCODING, and 4-thread isolate_session DACL concurrency
         cli_env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")}
         cli_env["PYTHONPATH"] = str(HERE.parent / "lib")
         cli_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        r_pipe = subprocess.run(
-            [sys.executable, "-B", "-m", "win_wrap", "--", sys.executable, "-s", "-B", "-"],
-            input=b'print("STDIN_PIPE_OK")\n',
-            capture_output=True,
-            env=cli_env,
-            timeout=30,
-        )
-        r_devnull = subprocess.run(
-            [sys.executable, "-B", "-m", "win_wrap", "--", sys.executable, "-s", "-B", "-c", "print('DEVNULL_OK')"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=cli_env,
-            timeout=30,
-        )
-        check("9a) Live CLI forwards piped stdin (wwrap -- python -) and never hangs on stdin=DEVNULL",
-              r_pipe.returncode == 0 and b"STDIN_PIPE_OK" in r_pipe.stdout
-              and r_devnull.returncode == 0 and b"DEVNULL_OK" in r_devnull.stdout,
-              (r_pipe.returncode, r_pipe.stdout, r_pipe.stderr, r_devnull.returncode, r_devnull.stdout))
 
-        uni_expected = "اختبار عربي ✅".encode("utf-8")
-        r_uni = subprocess.run(
-            [sys.executable, "-B", "-m", "win_wrap", "--", sys.executable, "-s", "-B", "-c", "print('اختبار عربي ✅')"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=cli_env,
-            timeout=30,
-        )
-        check("9b) Live CLI preserves UTF-8 Arabic + emoji output even when PYTHONUTF8 and PYTHONIOENCODING are unset",
-              r_uni.returncode == 0 and uni_expected in r_uni.stdout and b"????" not in r_uni.stdout,
-              (r_uni.returncode, r_uni.stdout, r_uni.stderr))
-
-        conc_dir = tempfile.mkdtemp(prefix="winsbx_conc_")
-        Path(conc_dir, "data.txt").write_text("CONC_OK", encoding="utf-8")
-        try:
-            conc_results = []
-            conc_lock = threading.Lock()
-            for _wave in range(3):
-                barrier = threading.Barrier(4)
-                wave_threads = []
-
-                def _conc_worker(w_idx):
-                    barrier.wait()
-                    o, e, c = W.run_python_windows(
-                        f"print(open({os.path.join(conc_dir, 'data.txt')!r}).read().strip(), {w_idx})",
-                        timeout=25,
-                        read_dirs=[conc_dir],
-                        isolate_session=True,
-                    )
-                    with conc_lock:
-                        conc_results.append((c, o.strip(), e))
-
-                for idx in range(4):
-                    t = threading.Thread(target=_conc_worker, args=(idx,))
-                    wave_threads.append(t)
-                    t.start()
-                for t in wave_threads:
-                    t.join(60)
-            icacls_out = subprocess.run(["icacls", conc_dir], capture_output=True, text=True, errors="replace", timeout=15).stdout
-            leaked_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", icacls_out)
-            check("9c) Live 4-thread concurrent isolate_session=True (3x4 waves) succeeds 12/12 with 0 leaked ephemeral SIDs in NTFS DACL",
-                  len(conc_results) == 12 and all(c == 0 and o.startswith("CONC_OK") for c, o, _ in conc_results) and leaked_sids == [],
-                  (conc_results, leaked_sids, icacls_out[:400]))
-        finally:
-            shutil.rmtree(conc_dir, ignore_errors=True)
-
-        # 9d) Live Arabic complex path + nested .venv under 4-thread isolate_session=True concurrency (12 tasks, 0 leaked SIDs across parent/.venv/pyvenv.cfg)
-        ar_root = tempfile.mkdtemp(prefix="winsbx_ar_")
-        ar_dir = os.path.join(ar_root, "مشروع تجربة (النسخة الأولى) & test", "تطبيق عملي")
-        os.makedirs(ar_dir, exist_ok=True)
-        try:
-            ar_venv = os.path.join(ar_dir, ".venv")
-            venv.create(ar_venv, with_pip=False)
-            ar_vpy = os.path.join(ar_venv, "Scripts", "python.exe")
-            ar_cfg = os.path.join(ar_venv, "pyvenv.cfg")
-            ar_cfg_orig = Path(ar_cfg).read_bytes()
-            ar_in = os.path.join(ar_dir, "بيانات دخل.txt")
-            Path(ar_in).write_text("عزل عربي ✅\n", encoding="utf-8")
-            ar_res = []
-            ar_lk = threading.Lock()
-            for _w in range(3):
-                bar = threading.Barrier(4)
-
-                def _ar_run(slot, w_num=_w, b=bar):
-                    idx = w_num * 4 + slot
-                    out_fn = f"مخرج_{idx}.txt"
-                    snippet = (
-                        f"import pathlib; t = pathlib.Path({ar_in!r}).read_text(encoding='utf-8').strip(); "
-                        f"pathlib.Path({out_fn!r}).write_text(f'AR_{idx}:{{t}}', encoding='utf-8'); print('AR_OK', {idx})"
-                    )
-                    b.wait()
-                    o, e, rc = W.run_process_windows(
-                        [ar_vpy, "-s", "-B", "-X", "utf8", "-c", snippet],
-                        cwd=ar_dir, timeout=30, max_processes=2,
-                        read_dirs=[ar_dir], write_dirs=[ar_dir], isolate_session=True,
-                    )
-                    with ar_lk:
-                        ar_res.append((idx, rc, o.strip(), e.strip()))
-
-                ts = [threading.Thread(target=_ar_run, args=(s,)) for s in range(4)]
-                for t in ts:
-                    t.start()
-                for t in ts:
-                    t.join(90)
-            ar_sids = {}
-            for lbl, target_p in (("parent", ar_dir), ("venv", ar_venv), ("cfg", ar_cfg)):
-                ic_out = subprocess.run(["icacls", target_p], capture_output=True, text=True, errors="replace", timeout=15).stdout
-                ar_sids[lbl] = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_out)
-            ar_files_ok = all(
-                (Path(ar_dir) / f"مخرج_{i}.txt").is_file() and f"AR_{i}:عزل عربي ✅" in (Path(ar_dir) / f"مخرج_{i}.txt").read_text(encoding="utf-8")
-                for i in range(12)
+        def _scenario_9ab():
+            r_pipe = subprocess.run(
+                [sys.executable, "-B", "-m", "win_wrap", "--", sys.executable, "-s", "-B", "-"],
+                input=b'print("STDIN_PIPE_OK")\n',
+                capture_output=True,
+                env=cli_env,
+                timeout=30,
             )
-            check("9d) Live Arabic path + nested .venv under 4-thread isolate_session=True (12/12) leaves 0 leaked SIDs in parent/.venv/pyvenv.cfg",
-                  len(ar_res) == 12 and all(rc == 0 and o.startswith("AR_OK") for _, rc, o, _ in ar_res)
-                  and ar_files_ok and Path(ar_cfg).read_bytes() == ar_cfg_orig
-                  and all(v == [] for v in ar_sids.values()),
-                  (ar_res[:4], ar_files_ok, ar_sids))
-        finally:
-            shutil.rmtree(ar_root, ignore_errors=True)
-
-        # 9e) Live CLI rejection of \??\C:\Windows and real NTFS ADS note.txt:hidden_stream without creating any host directory
-        ads_tmp = tempfile.mkdtemp(prefix="winsbx_ads_")
-        try:
-            ads_note = os.path.join(ads_tmp, "note.txt")
-            Path(ads_note).write_text("base\n", encoding="utf-8")
-            ads_stream = ads_note + ":hidden_stream"
-            Path(ads_stream).write_text("SECRET_ADS\n", encoding="utf-8")
-            r_nt = subprocess.run(
-                [sys.executable, "-B", "-m", "win_wrap", "--isolate-session", "--bind", r"\??\C:\Windows", "--", "cmd.exe", "/c", "echo", "NO"],
-                cwd=ads_tmp, stdin=subprocess.DEVNULL, capture_output=True, env=cli_env, timeout=30,
+            r_devnull = subprocess.run(
+                [sys.executable, "-B", "-m", "win_wrap", "--", sys.executable, "-s", "-B", "-c", "print('DEVNULL_OK')"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=cli_env,
+                timeout=30,
             )
-            r_ads = subprocess.run(
-                [sys.executable, "-B", "-m", "win_wrap", "--isolate-session", "--ro-bind", ads_stream, "--", "cmd.exe", "/c", "echo", "NO"],
-                cwd=ads_tmp, stdin=subprocess.DEVNULL, capture_output=True, env=cli_env, timeout=30,
-            )
-            check("9e) Live CLI rejects \\??\\C:\\Windows (rc=125, no folder created) and real NTFS ADS note.txt:hidden_stream (rc=125)",
-                  r_nt.returncode == W.EXIT_SANDBOX and not os.path.exists(os.path.join(ads_tmp, "Windows"))
-                  and r_ads.returncode == W.EXIT_SANDBOX and b"alternate data stream" in r_ads.stderr.lower(),
-                  (r_nt.returncode, r_nt.stderr, os.path.exists(os.path.join(ads_tmp, "Windows")), r_ads.returncode, r_ads.stderr))
-        finally:
-            shutil.rmtree(ads_tmp, ignore_errors=True)
+            check("9a) Live CLI forwards piped stdin (wwrap -- python -) and never hangs on stdin=DEVNULL",
+                  r_pipe.returncode == 0 and b"STDIN_PIPE_OK" in r_pipe.stdout
+                  and r_devnull.returncode == 0 and b"DEVNULL_OK" in r_devnull.stdout,
+                  (r_pipe.returncode, r_pipe.stdout, r_pipe.stderr, r_devnull.returncode, r_devnull.stdout))
 
-        problems = W.cleanup_sandbox([scratch])
-        check("6) cleanup_sandbox revokes ACLs and deletes profile cleanly", problems == [], problems)
+            uni_expected = "اختبار عربي ✅".encode("utf-8")
+            r_uni = subprocess.run(
+                [sys.executable, "-B", "-m", "win_wrap", "--", sys.executable, "-s", "-B", "-c", "print('اختبار عربي ✅')"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=cli_env,
+                timeout=30,
+            )
+            check("9b) Live CLI preserves UTF-8 Arabic + emoji output even when PYTHONUTF8 and PYTHONIOENCODING are unset",
+                  r_uni.returncode == 0 and uni_expected in r_uni.stdout and b"????" not in r_uni.stdout,
+                  (r_uni.returncode, r_uni.stdout, r_uni.stderr))
+
+        def _scenario_9c():
+            conc_dir = tempfile.mkdtemp(prefix="winsbx_conc_")
+            Path(conc_dir, "data.txt").write_text("CONC_OK", encoding="utf-8")
+            try:
+                conc_results = []
+                conc_lock = threading.Lock()
+                for _wave in range(3):
+                    barrier = threading.Barrier(4)
+                    wave_threads = []
+
+                    def _conc_worker(w_idx):
+                        barrier.wait()
+                        o, e, c = W.run_python_windows(
+                            f"print(open({os.path.join(conc_dir, 'data.txt')!r}).read().strip(), {w_idx})",
+                            timeout=25,
+                            read_dirs=[conc_dir],
+                            isolate_session=True,
+                        )
+                        with conc_lock:
+                            conc_results.append((c, o.strip(), e))
+
+                    for idx in range(4):
+                        t = threading.Thread(target=_conc_worker, args=(idx,))
+                        wave_threads.append(t)
+                        t.start()
+                    for t in wave_threads:
+                        t.join(60)
+                icacls_out = subprocess.run(["icacls", conc_dir], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                leaked_sids = re.findall(r"S-1-15-2-\d+(?:-\d+)+", icacls_out)
+                check("9c) Live 4-thread concurrent isolate_session=True (3x4 waves) succeeds 12/12 with 0 leaked ephemeral SIDs in NTFS DACL",
+                      len(conc_results) == 12 and all(c == 0 and o.startswith("CONC_OK") for c, o, _ in conc_results) and leaked_sids == [],
+                      (conc_results, leaked_sids, icacls_out[:400]))
+            finally:
+                shutil.rmtree(conc_dir, ignore_errors=True)
+
+        def _scenario_9d():
+            import venv
+            # 9d) Live Arabic complex path + nested .venv under 4-thread isolate_session=True concurrency (12 tasks, 0 leaked SIDs across parent/.venv/pyvenv.cfg)
+            ar_root = tempfile.mkdtemp(prefix="winsbx_ar_")
+            ar_dir = os.path.join(ar_root, "مشروع تجربة (النسخة الأولى) & test", "تطبيق عملي")
+            os.makedirs(ar_dir, exist_ok=True)
+            try:
+                ar_venv = os.path.join(ar_dir, ".venv")
+                venv.create(ar_venv, with_pip=False)
+                ar_vpy = os.path.join(ar_venv, "Scripts", "python.exe")
+                ar_cfg = os.path.join(ar_venv, "pyvenv.cfg")
+                ar_cfg_orig = Path(ar_cfg).read_bytes()
+                ar_in = os.path.join(ar_dir, "بيانات دخل.txt")
+                Path(ar_in).write_text("عزل عربي ✅\n", encoding="utf-8")
+                ar_res = []
+                ar_lk = threading.Lock()
+                for _w in range(3):
+                    bar = threading.Barrier(4)
+
+                    def _ar_run(slot, w_num=_w, b=bar):
+                        idx = w_num * 4 + slot
+                        out_fn = f"مخرج_{idx}.txt"
+                        snippet = (
+                            f"import pathlib; t = pathlib.Path({ar_in!r}).read_text(encoding='utf-8').strip(); "
+                            f"pathlib.Path({out_fn!r}).write_text(f'AR_{idx}:{{t}}', encoding='utf-8'); print('AR_OK', {idx})"
+                        )
+                        b.wait()
+                        o, e, rc = W.run_process_windows(
+                            [ar_vpy, "-s", "-B", "-X", "utf8", "-c", snippet],
+                            cwd=ar_dir, timeout=30, max_processes=2,
+                            read_dirs=[ar_dir], write_dirs=[ar_dir], isolate_session=True,
+                        )
+                        with ar_lk:
+                            ar_res.append((idx, rc, o.strip(), e.strip()))
+
+                    ts = [threading.Thread(target=_ar_run, args=(s,)) for s in range(4)]
+                    for t in ts:
+                        t.start()
+                    for t in ts:
+                        t.join(90)
+                ar_sids = {}
+                for lbl, target_p in (("parent", ar_dir), ("venv", ar_venv), ("cfg", ar_cfg)):
+                    ic_out = subprocess.run(["icacls", target_p], capture_output=True, text=True, errors="replace", timeout=15).stdout
+                    ar_sids[lbl] = re.findall(r"S-1-15-2-\d+(?:-\d+)+", ic_out)
+                ar_files_ok = all(
+                    (Path(ar_dir) / f"مخرج_{i}.txt").is_file() and f"AR_{i}:عزل عربي ✅" in (Path(ar_dir) / f"مخرج_{i}.txt").read_text(encoding="utf-8")
+                    for i in range(12)
+                )
+                check("9d) Live Arabic path + nested .venv under 4-thread isolate_session=True (12/12) leaves 0 leaked SIDs in parent/.venv/pyvenv.cfg",
+                      len(ar_res) == 12 and all(rc == 0 and o.startswith("AR_OK") for _, rc, o, _ in ar_res)
+                      and ar_files_ok and Path(ar_cfg).read_bytes() == ar_cfg_orig
+                      and all(v == [] for v in ar_sids.values()),
+                      (ar_res[:4], ar_files_ok, ar_sids))
+            finally:
+                shutil.rmtree(ar_root, ignore_errors=True)
+
+        def _scenario_9e():
+            # 9e) Live CLI rejection of \??\C:\Windows and real NTFS ADS note.txt:hidden_stream without creating any host directory
+            ads_tmp = tempfile.mkdtemp(prefix="winsbx_ads_")
+            try:
+                ads_note = os.path.join(ads_tmp, "note.txt")
+                Path(ads_note).write_text("base\n", encoding="utf-8")
+                ads_stream = ads_note + ":hidden_stream"
+                Path(ads_stream).write_text("SECRET_ADS\n", encoding="utf-8")
+                r_nt = subprocess.run(
+                    [sys.executable, "-B", "-m", "win_wrap", "--isolate-session", "--bind", r"\??\C:\Windows", "--", "cmd.exe", "/c", "echo", "NO"],
+                    cwd=ads_tmp, stdin=subprocess.DEVNULL, capture_output=True, env=cli_env, timeout=30,
+                )
+                r_ads = subprocess.run(
+                    [sys.executable, "-B", "-m", "win_wrap", "--isolate-session", "--ro-bind", ads_stream, "--", "cmd.exe", "/c", "echo", "NO"],
+                    cwd=ads_tmp, stdin=subprocess.DEVNULL, capture_output=True, env=cli_env, timeout=30,
+                )
+                check("9e) Live CLI rejects \\??\\C:\\Windows (rc=125, no folder created) and real NTFS ADS note.txt:hidden_stream (rc=125)",
+                      r_nt.returncode == W.EXIT_SANDBOX and not os.path.exists(os.path.join(ads_tmp, "Windows"))
+                      and r_ads.returncode == W.EXIT_SANDBOX and b"alternate data stream" in r_ads.stderr.lower(),
+                      (r_nt.returncode, r_nt.stderr, os.path.exists(os.path.join(ads_tmp, "Windows")), r_ads.returncode, r_ads.stderr))
+            finally:
+                shutil.rmtree(ads_tmp, ignore_errors=True)
+
+        def _scenario_6():
+            problems = W.cleanup_sandbox([scratch])
+            check("6) cleanup_sandbox revokes ACLs and deletes profile cleanly", problems == [], problems)
+
+        _run_live_scenario("1) Network isolation", _scenario_1)
+        _run_live_scenario("2) Memory cap", _scenario_2)
+        _run_live_scenario("3) Timeout & orphan termination", _scenario_3)
+        _run_live_scenario("4) Filesystem isolation", _scenario_4)
+        _run_live_scenario("4f) Live NTFS junction rejection", _scenario_4f)
+        _run_live_scenario("4g) Junction ACL inheritance guard", _scenario_4g)
+        _run_live_scenario("5) probe()", _scenario_5)
+        _run_live_scenario("7) Latency benchmarks", _scenario_7)
+        _run_live_scenario("8) Virtualenv (venv)", _scenario_8)
+        _run_live_scenario("9a/9b) Live CLI stdin & UTF-8", _scenario_9ab)
+        _run_live_scenario("9c) Live 4-thread concurrency", _scenario_9c)
+        _run_live_scenario("9d) Live Arabic path + .venv concurrency", _scenario_9d)
+        _run_live_scenario("9e) Live CLI \\??\\ & ADS rejection", _scenario_9e)
+        _run_live_scenario("6) cleanup_sandbox", _scenario_6)
     finally:
         try:
             canary.unlink()
@@ -2600,8 +2858,8 @@ def main():
     try:
         part_a()
         part_a_release()
-        part_b()
-        part_b_mcp()
+        _run_live_scenario("Part B (live OS confinement)", part_b)
+        _run_live_scenario("Part B-MCP (live MCP server)", part_b_mcp)
     finally:
         td = Path(tempfile.gettempdir())
         for pat in ("winsbx_fake_*", "winsbx_core_*", "winsbx_dl_*", "winsbx_proc_*", "winsbx_prof_*", "winsbx_test_*", "winsbx_venv_*", "winsbx_extra_out"):
